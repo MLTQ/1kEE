@@ -201,6 +201,53 @@ impl RecentDetails {
         self.bytes += bytes;
         self.entries.push_back((request, detail));
     }
+
+    /// Return all already-loaded detail rasters for `root` that intersect
+    /// `visible` and span at least `min_span_deg`, ordered coarsest → finest.
+    /// Keeps previously loaded tiles visible across zoom-in and zoom-out until
+    /// higher- or lower-resolution replacements are ready.
+    fn retained_for_view(
+        &self,
+        root: Option<&Path>,
+        visible: [f32; 4],
+        min_span_deg: f32,
+        max_tiles: usize,
+    ) -> Vec<Arc<super::atlas_surface::Raster>> {
+        let vis_center_lon = (visible[0] + visible[2]) * 0.5;
+        let mut matches: Vec<(f32, Arc<super::atlas_surface::Raster>)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.root.as_deref() == root)
+            .filter_map(|(_, d)| {
+                let b = d.raster.bounds;
+                let span_lon = (b[2] - b[0]).abs();
+                let span_lat = (b[3] - b[1]).abs();
+                if span_lon < min_span_deg && span_lat < min_span_deg {
+                    return None;
+                }
+                let shift = ((vis_center_lon - (b[0] + b[2]) * 0.5) / 360.0).round() * 360.0;
+                let w = b[0] + shift;
+                let e = b[2] + shift;
+                if e <= visible[0] || w >= visible[2] || b[3] <= visible[1] || b[1] >= visible[3] {
+                    return None;
+                }
+                Some((span_lon * span_lat, d.raster.clone()))
+            })
+            .collect();
+        // Coarsest first so finer tiles cleanly nest inside coarser ones.
+        matches.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        matches.dedup_by_key(|(_, r)| r.id);
+        if matches.len() > max_tiles {
+            // Keep the coarsest covering tile plus the finest tiles.
+            let mut trimmed = Vec::with_capacity(max_tiles);
+            trimmed.push(matches[0].1.clone());
+            let tail = matches.len() - (max_tiles - 1);
+            trimmed.extend(matches[tail..].iter().map(|(_, r)| r.clone()));
+            trimmed
+        } else {
+            matches.into_iter().map(|(_, r)| r).collect()
+        }
+    }
 }
 static RECENT: OnceLock<Mutex<RecentDetails>> = OnceLock::new();
 #[cfg(test)]
@@ -494,9 +541,41 @@ pub(super) fn draw_local(
     }
 }
 
+/// 12-level planetary-to-metre contour interval ladder driven by screen ground
+/// resolution (`meters_per_pixel`), preventing contour crowding near global view
+/// while refining smoothly down to 0.5 m at parcel scale.
+pub(super) fn unified_contour_interval_m(meters_per_pixel: f64) -> f32 {
+    if meters_per_pixel > 10_000.0 {
+        2_000.0
+    } else if meters_per_pixel > 6_000.0 {
+        1_000.0
+    } else if meters_per_pixel > 3_000.0 {
+        500.0
+    } else if meters_per_pixel > 1_400.0 {
+        250.0
+    } else if meters_per_pixel > 650.0 {
+        100.0
+    } else if meters_per_pixel > 280.0 {
+        50.0
+    } else if meters_per_pixel > 110.0 {
+        25.0
+    } else if meters_per_pixel > 40.0 {
+        10.0
+    } else if meters_per_pixel > 14.0 {
+        5.0
+    } else if meters_per_pixel > 4.0 {
+        2.0
+    } else if meters_per_pixel > 1.2 {
+        1.0
+    } else {
+        0.5
+    }
+}
+
 /// Unified continuous Atlas terrain drawer: layers the global overview, 5° GEBCO
-/// tiles, and regional/local SRTM & fine DEM rasters into the shared Reversed-Z
-/// `UnifiedTerrainCallback`, smoothly refining from planet scale down to metres.
+/// tiles, and retained multi-LOD SRTM & fine DEM rasters into the shared Reversed-Z
+/// `UnifiedTerrainCallback`, never clearing loaded tiles on zoom until replaced
+/// by higher- or lower-resolution GPU-ready tiles.
 pub(super) fn draw_unified(
     painter: &egui::Painter,
     proj: &super::projection::MapProjection,
@@ -515,24 +594,42 @@ pub(super) fn draw_unified(
 
     let mut forest = None;
     let half_deg = proj.visible_half_extent_deg();
-    if half_deg <= 6.0
-        && let Some(vis) = proj.visible_bounds()
-    {
-        let visible = [vis[0] as f32, vis[1] as f32, vis[2] as f32, vis[3] as f32];
-        if let Some(region) = super::atlas_viewport::Region::padded(visible)
-            && let Some(detail) = detail_texture_visible(painter.ctx(), root, region, visible, true)
+    let visible_f32 = proj
+        .visible_bounds()
+        .map(|vis| [vis[0] as f32, vis[1] as f32, vis[2] as f32, vis[3] as f32]);
+
+    // Retain already-loaded detail rasters across BOTH zoom-in and zoom-out
+    // whenever they still occupy at least ~24 px on screen.
+    if let Some(visible) = visible_f32 {
+        let min_span_deg = ((proj.meters_per_pixel() * 24.0) / 111_320.0) as f32;
+        if let Some(recent) = RECENT.get()
+            && let Ok(cache) = recent.try_lock()
         {
-            if painter
-                .ctx()
-                .data(|d| d.get_temp::<bool>(egui::Id::new("vr-local-capture")).unwrap_or(false))
-            {
-                painter.ctx().data_mut(|d| {
-                    d.insert_temp(egui::Id::new("vr-local-raster"), detail.raster.clone());
-                });
+            for retained in cache.retained_for_view(root, visible, min_span_deg, 5) {
+                if !rasters.iter().any(|r| r.id == retained.id) {
+                    rasters.push(retained);
+                }
             }
-            if model.show_trees {
-                forest = super::atlas_forest::get(painter.ctx(), root, &detail.raster);
-            }
+        }
+    }
+
+    if half_deg <= 6.0
+        && let Some(visible) = visible_f32
+        && let Some(region) = super::atlas_viewport::Region::padded(visible)
+        && let Some(detail) = detail_texture_visible(painter.ctx(), root, region, visible, true)
+    {
+        if painter
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::new("vr-local-capture")).unwrap_or(false))
+        {
+            painter.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("vr-local-raster"), detail.raster.clone());
+            });
+        }
+        if model.show_trees {
+            forest = super::atlas_forest::get(painter.ctx(), root, &detail.raster);
+        }
+        if !rasters.iter().any(|r| r.id == detail.raster.id) {
             rasters.push(detail.raster.clone());
         }
     }
@@ -555,25 +652,10 @@ pub(super) fn draw_unified(
     }
 
     if !rasters.is_empty() {
-        let interval = if half_deg > 12.0 {
-            200.0
-        } else if half_deg > 4.0 {
-            100.0
-        } else if half_deg > 1.2 {
-            50.0
-        } else if half_deg > 0.3 {
-            25.0
-        } else if half_deg > 0.08 {
-            10.0
-        } else if half_deg > 0.025 {
-            5.0
-        } else if half_deg > 0.008 {
-            2.0
-        } else {
-            1.0
-        };
+        let interval = unified_contour_interval_m(proj.meters_per_pixel());
         painter.add(
             super::unified_terrain_pass::UnifiedTerrainCallback {
+                ctx: painter.ctx().clone(),
                 proj: *proj,
                 rasters,
                 forest,
@@ -603,6 +685,8 @@ pub(crate) fn clear() {
     super::atlas_globe_tiles::clear();
     super::atlas_surface::clear();
     super::atlas_forest::clear();
+    super::unified_terrain_pass::clear_gpu_cache();
+    super::unified_scene::clear_retained_contours();
     if let Some(recent) = RECENT.get() {
         recent.lock().unwrap().clear();
     }

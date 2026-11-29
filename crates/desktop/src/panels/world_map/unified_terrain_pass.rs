@@ -3,14 +3,27 @@
 //! Draws overview, 5° GEBCO tiles, SRTM, and fine DEM rasters through a single
 //! Reversed-Z pipeline directly into [`UnifiedSceneTarget`] (desktop) or stereo
 //! OpenXR eye targets (VR), supporting both Perspective and Orthographic modes.
+//!
+//! GPU texture uploads are strictly bounded per frame (incremental row strips)
+//! so streaming new tiles or forest masks never stalls the main render thread,
+//! and already-resident coarser/finer tiles remain displayed seamlessly until
+//! their replacements finish uploading.
 
 use super::atlas_forest;
 use super::atlas_surface::Raster;
 use super::projection::{MapProjection, RtcCameraUniforms, geo_to_ecef, local_enu_basis};
 use super::unified_scene_target::{SCENE_COLOR_FORMAT, SCENE_DEPTH_FORMAT, UnifiedSceneTarget};
 use eframe::{egui_wgpu, wgpu};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TERRAIN_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidate resident GPU terrain tiles on explicit cache reset (Cache Blast).
+pub fn clear_gpu_cache() {
+    TERRAIN_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Byte-for-byte mirror of `Uniforms` in `unified_terrain.wgsl` (320 bytes).
 #[repr(C)]
@@ -36,15 +49,32 @@ const _: () = assert!(std::mem::size_of::<UnifiedTerrainUniforms>() == 320);
 
 const UNIFORM_STRIDE: u64 = 512; // 256-aligned stride >= 320
 const MAX_TILES_PER_FRAME: usize = 256;
+const STRIP_BYTES: usize = 512 * 1024;
 
 struct GpuTile {
-    _height: wgpu::Texture,
-    _color: wgpu::Texture,
-    _forest: wgpu::Texture,
+    height_tex: wgpu::Texture,
+    color_tex: wgpu::Texture,
+    forest_tex: wgpu::Texture,
+    size: [usize; 2],
+    uploaded_rows: usize,
     forest_id: u64,
+    forest_size: [usize; 2],
+    forest_uploaded_rows: usize,
     bind_group: wgpu::BindGroup,
     last_used: u64,
     bytes: usize,
+}
+
+impl GpuTile {
+    #[inline]
+    fn is_ready(&self) -> bool {
+        self.uploaded_rows >= self.size[1]
+    }
+
+    #[inline]
+    fn is_forest_ready(&self, mask_id: u64) -> bool {
+        self.forest_id == mask_id && self.forest_uploaded_rows >= self.forest_size[1]
+    }
 }
 
 pub struct UnifiedTerrainResources {
@@ -57,7 +87,47 @@ pub struct UnifiedTerrainResources {
     tiles: HashMap<u64, GpuTile>,
     total_bytes: usize,
     budget_bytes: usize,
+    upload_budget_bytes: usize,
+    generation: u64,
     tick: u64,
+}
+
+fn make_source_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    height_tex: &wgpu::Texture,
+    color_tex: &wgpu::Texture,
+    forest_tex: &wgpu::Texture,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unified_terrain_source_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &height_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(
+                    &color_tex.create_view(&Default::default()),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(
+                    &forest_tex.create_view(&Default::default()),
+                ),
+            },
+        ],
+    })
 }
 
 impl UnifiedTerrainResources {
@@ -216,6 +286,7 @@ impl UnifiedTerrainResources {
             ],
         });
 
+        let gpu = crate::gpu_config::settings();
         Self {
             pipeline,
             source_layout,
@@ -225,33 +296,36 @@ impl UnifiedTerrainResources {
             uniform_bind,
             tiles: HashMap::new(),
             total_bytes: 0,
-            budget_bytes: crate::gpu_config::settings().atlas_gpu_bytes.max(256 << 20),
+            budget_bytes: gpu.atlas_gpu_bytes.max(512 << 20),
+            upload_budget_bytes: gpu.upload_bytes.clamp(2 << 20, 8 << 20),
+            generation: TERRAIN_GENERATION.load(Ordering::Relaxed),
             tick: 0,
         }
     }
 
-    fn ensure_tile(
+    fn sync_generation(&mut self) {
+        let generation = TERRAIN_GENERATION.load(Ordering::Relaxed);
+        if self.generation != generation {
+            self.tiles.clear();
+            self.total_bytes = 0;
+            self.generation = generation;
+        }
+    }
+
+    /// Allocate GPU textures lazily and advance row-strip uploads within `budget`
+    /// bytes. Never re-uploads height/color when only the forest mask changes.
+    fn stage_tile(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         raster: &Arc<Raster>,
         forest: Option<&Arc<atlas_forest::Mask>>,
-    ) {
-        self.tick = self.tick.wrapping_add(1);
-        let want_forest_id = forest.filter(|m| m.raster_id == raster.id).map_or(0, |m| m.id);
-        let needs_create = !self.tiles.contains_key(&raster.id);
-        let needs_forest_update = self
-            .tiles
-            .get(&raster.id)
-            .is_some_and(|t| t.forest_id != want_forest_id);
-
-        if needs_create || needs_forest_update {
-            if let Some(old) = self.tiles.remove(&raster.id) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-            }
+        budget: &mut usize,
+    ) -> bool {
+        let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+        if !self.tiles.contains_key(&raster.id) {
             let w = raster.size[0] as u32;
             let h = raster.size[1] as u32;
-            let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
             let height_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unified_terrain_height"),
                 size: wgpu::Extent3d {
@@ -280,44 +354,11 @@ impl UnifiedTerrainResources {
                 usage,
                 view_formats: &[],
             });
-            queue.write_texture(
-                height_tex.as_image_copy(),
-                bytemuck::cast_slice(&raster.heights),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            queue.write_texture(
-                color_tex.as_image_copy(),
-                &raster.colors,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            let (fw, fh, forest_pixels) = match forest.filter(|m| m.raster_id == raster.id) {
-                Some(mask) => (mask.size[0] as u32, mask.size[1] as u32, mask.pixels.as_slice()),
-                None => (1, 1, &[0u8][..]),
-            };
             let forest_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("unified_terrain_forest"),
+                label: Some("unified_terrain_forest_empty"),
                 size: wgpu::Extent3d {
-                    width: fw,
-                    height: fh,
+                    width: 1,
+                    height: 1,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -329,78 +370,200 @@ impl UnifiedTerrainResources {
             });
             queue.write_texture(
                 forest_tex.as_image_copy(),
-                forest_pixels,
+                &[0u8],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(fw),
-                    rows_per_image: Some(fh),
+                    bytes_per_row: Some(1),
+                    rows_per_image: Some(1),
                 },
                 wgpu::Extent3d {
-                    width: fw,
-                    height: fh,
+                    width: 1,
+                    height: 1,
                     depth_or_array_layers: 1,
                 },
             );
-
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("unified_terrain_source_bg"),
-                layout: &self.source_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &height_tex.create_view(&Default::default()),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &color_tex.create_view(&Default::default()),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(
-                            &forest_tex.create_view(&Default::default()),
-                        ),
-                    },
-                ],
-            });
-            let bytes = (w as usize * h as usize * 8) + (fw as usize * fh as usize);
+            let bind_group = make_source_bind_group(
+                device,
+                &self.source_layout,
+                &self.sampler,
+                &height_tex,
+                &color_tex,
+                &forest_tex,
+            );
+            let bytes = raster.size[0] * raster.size[1] * 8 + 1;
             self.total_bytes += bytes;
             self.tiles.insert(
                 raster.id,
                 GpuTile {
-                    _height: height_tex,
-                    _color: color_tex,
-                    _forest: forest_tex,
-                    forest_id: want_forest_id,
+                    height_tex,
+                    color_tex,
+                    forest_tex,
+                    size: raster.size,
+                    uploaded_rows: 0,
+                    forest_id: 0,
+                    forest_size: [1, 1],
+                    forest_uploaded_rows: 1,
                     bind_group,
                     last_used: self.tick,
                     bytes,
                 },
             );
-            // LRU evict oldest tiles if over GPU budget.
-            while self.total_bytes > self.budget_bytes && self.tiles.len() > 2 {
-                let oldest = self
-                    .tiles
-                    .iter()
-                    .min_by_key(|(_, t)| t.last_used)
-                    .map(|(&id, _)| id);
-                if let Some(id) = oldest
-                    && let Some(removed) = self.tiles.remove(&id)
-                {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-                } else {
-                    break;
-                }
+        }
+
+        let tile = self.tiles.get_mut(&raster.id).unwrap();
+        tile.last_used = self.tick;
+
+        // 1. Incrementally upload height + color in bounded row strips.
+        let row_bytes = raster.size[0] * 8;
+        while tile.uploaded_rows < raster.size[1] && *budget > 0 {
+            let max_rows_by_strip = (STRIP_BYTES / row_bytes.max(1)).max(1);
+            let max_rows_by_budget = (*budget / row_bytes.max(1)).max(1);
+            let rows = max_rows_by_strip
+                .min(max_rows_by_budget)
+                .min(raster.size[1] - tile.uploaded_rows);
+            let bytes = rows * row_bytes;
+            if bytes > *budget && tile.uploaded_rows > 0 {
+                break;
             }
-        } else if let Some(tile) = self.tiles.get_mut(&raster.id) {
-            tile.last_used = self.tick;
+            let start = tile.uploaded_rows * raster.size[0];
+            let end = start + rows * raster.size[0];
+            let layout = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(raster.size[0] as u32 * 4),
+                rows_per_image: Some(rows as u32),
+            };
+            let extent = wgpu::Extent3d {
+                width: raster.size[0] as u32,
+                height: rows as u32,
+                depth_or_array_layers: 1,
+            };
+            let origin = wgpu::Origin3d {
+                x: 0,
+                y: tile.uploaded_rows as u32,
+                z: 0,
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tile.height_tex,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&raster.heights[start..end]),
+                layout,
+                extent,
+            );
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tile.color_tex,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &raster.colors[start * 4..end * 4],
+                layout,
+                extent,
+            );
+            tile.uploaded_rows += rows;
+            *budget = budget.saturating_sub(bytes);
+        }
+
+        // 2. Independently stage forest mask if one matches this raster — never
+        //    re-allocating or re-uploading height/color textures.
+        let mut forest_pending = false;
+        if let Some(mask) = forest.filter(|m| m.raster_id == raster.id) {
+            if tile.forest_id != mask.id {
+                let fw = mask.size[0] as u32;
+                let fh = mask.size[1] as u32;
+                let old_forest_bytes = tile.forest_size[0] * tile.forest_size[1];
+                let new_forest_bytes = mask.size[0] * mask.size[1];
+                let forest_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("unified_terrain_forest"),
+                    size: wgpu::Extent3d {
+                        width: fw,
+                        height: fh,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage,
+                    view_formats: &[],
+                });
+                tile.bind_group = make_source_bind_group(
+                    device,
+                    &self.source_layout,
+                    &self.sampler,
+                    &tile.height_tex,
+                    &tile.color_tex,
+                    &forest_tex,
+                );
+                tile.forest_tex = forest_tex;
+                tile.forest_id = mask.id;
+                tile.forest_size = mask.size;
+                tile.forest_uploaded_rows = 0;
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_forest_bytes)
+                    + new_forest_bytes;
+                tile.bytes = tile.bytes.saturating_sub(old_forest_bytes) + new_forest_bytes;
+            }
+            let f_row_bytes = mask.size[0].max(1);
+            while tile.forest_uploaded_rows < mask.size[1] && *budget > 0 {
+                let rows = (STRIP_BYTES / f_row_bytes)
+                    .max(1)
+                    .min((*budget / f_row_bytes).max(1))
+                    .min(mask.size[1] - tile.forest_uploaded_rows);
+                let bytes = rows * f_row_bytes;
+                let start = tile.forest_uploaded_rows * mask.size[0];
+                let end = start + rows * mask.size[0];
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tile.forest_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: tile.forest_uploaded_rows as u32,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &mask.pixels[start..end],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(mask.size[0] as u32),
+                        rows_per_image: Some(rows as u32),
+                    },
+                    wgpu::Extent3d {
+                        width: mask.size[0] as u32,
+                        height: rows as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                tile.forest_uploaded_rows += rows;
+                *budget = budget.saturating_sub(bytes);
+            }
+            forest_pending = tile.forest_uploaded_rows < mask.size[1];
+        }
+
+        !tile.is_ready() || forest_pending
+    }
+
+    fn evict_cold(&mut self, keep: &HashSet<u64>) {
+        while self.total_bytes > self.budget_bytes {
+            let oldest = self
+                .tiles
+                .iter()
+                .filter(|(id, _)| !keep.contains(id))
+                .min_by_key(|(_, t)| t.last_used)
+                .map(|(&id, _)| id);
+            let Some(id) = oldest else {
+                break;
+            };
+            if let Some(removed) = self.tiles.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
         }
     }
 
@@ -422,19 +585,70 @@ impl UnifiedTerrainResources {
         coastlines: bool,
         contour_width_px: f32,
         contour_interval_m: f32,
-    ) {
+    ) -> bool {
+        self.sync_generation();
         if rasters.is_empty() {
-            return;
+            return false;
         }
+        self.tick = self.tick.wrapping_add(1);
         let count = rasters.len().min(MAX_TILES_PER_FRAME);
 
-        // Build 72×36 5°-tile coverage mask so the global overview discards
-        // cells already covered by higher-res 5° tiles.
+        // 1. Stage uploads incrementally within the per-frame byte budget.
+        let mut budget = self.upload_budget_bytes;
+        let mut any_pending = false;
+        let mut keep = HashSet::with_capacity(count);
+        for r in rasters.iter().take(count) {
+            keep.insert(r.id);
+            if self.stage_tile(device, queue, r, forest, &mut budget) {
+                any_pending = true;
+            }
+        }
+        // Only evict cold off-screen tiles AFTER touching every active raster.
+        self.evict_cold(&keep);
+
+        // 2. Gather only GPU-ready tiles so incomplete uploads never replace or
+        //    punch holes in already-visible coarser/finer tiles.
+        let mut ready: Vec<&Arc<Raster>> = rasters
+            .iter()
+            .take(count)
+            .filter(|r| self.tiles.get(&r.id).is_some_and(GpuTile::is_ready))
+            .collect();
+        if ready.is_empty() {
+            return any_pending;
+        }
+
+        // Order strictly coarsest -> finest (Global overview -> 5° tiles -> detail pyramid).
+        ready.sort_by(|a, b| {
+            let tier = |r: &Raster| {
+                let b = r.core.unwrap_or(r.bounds);
+                let span = (b[2] - b[0]).abs();
+                if span > 180.0 {
+                    0u8
+                } else if r.core.is_some() {
+                    1u8
+                } else {
+                    2u8
+                }
+            };
+            let span_a = {
+                let b = a.core.unwrap_or(a.bounds);
+                (b[2] - b[0]).abs() * (b[3] - b[1]).abs()
+            };
+            let span_b = {
+                let b = b.core.unwrap_or(b.bounds);
+                (b[2] - b[0]).abs() * (b[3] - b[1]).abs()
+            };
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| span_b.total_cmp(&span_a))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        // 3. Build 72×36 5°-tile coverage mask + ordered detail stack from READY tiles only.
         let mut coverage = [0u8; 72 * 36];
         let mut has_5deg_tiles = false;
-        let mut finest_detail_bounds: Option<[f32; 4]> = None;
-
-        for r in rasters.iter().take(count) {
+        let mut ready_details: Vec<(u64, [f32; 4])> = Vec::new();
+        for r in &ready {
             if let Some(core) = r.core {
                 let span_lon = core[2] - core[0];
                 let span_lat = core[3] - core[1];
@@ -447,7 +661,7 @@ impl UnifiedTerrainResources {
                     }
                 }
             } else if (r.bounds[2] - r.bounds[0]) < 180.0 {
-                finest_detail_bounds = Some(r.bounds);
+                ready_details.push((r.id, r.bounds));
             }
         }
         queue.write_texture(
@@ -472,9 +686,10 @@ impl UnifiedTerrainResources {
         let major_col = super::gpu_color::rgba(crate::theme::hot_color());
         let minor_col = super::gpu_color::rgba(crate::theme::contour_color());
 
-        let mut draw_specs: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(count);
-        for (slot, r) in rasters.iter().take(count).enumerate() {
-            self.ensure_tile(device, queue, r, forest);
+        let mut draw_specs: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(ready.len());
+        let coarsest_detail_bounds = ready_details.first().map(|(_, b)| *b);
+
+        for (slot, r) in ready.iter().enumerate() {
             let draw_bounds = r.core.unwrap_or(r.bounds);
             let center_lon = ((draw_bounds[0] + draw_bounds[2]) * 0.5) as f64;
             let center_lat = ((draw_bounds[1] + draw_bounds[3]) * 0.5) as f64;
@@ -498,23 +713,46 @@ impl UnifiedTerrainResources {
                 .min(((span_lat * px_per_deg).ceil() as usize).max(if is_global { 64 } else { 24 }))
                 .max(4) as u32;
 
-            let (exclude_mode, exclude_bounds) = if is_global {
-                if let Some(detail) = finest_detail_bounds {
-                    (1.0_f32, detail)
-                } else if has_5deg_tiles {
-                    (2.0_f32, [0.0; 4])
-                } else {
-                    (0.0_f32, [0.0; 4])
+            // Bitmask exclusion (`1 = 5° mask`, `2 = bbox exclude`):
+            // - Global overview excludes BOTH ready 5° tiles AND ready detail tiles.
+            // - 5° tiles exclude ready detail tiles.
+            // - Coarser detail tiles exclude the next finer ready detail tile inside them.
+            let (exclude_flags, exclude_bounds, lod_tier) = if is_global {
+                let mut ex = 0u32;
+                let mut eb = [0.0f32; 4];
+                if has_5deg_tiles {
+                    ex |= 1;
                 }
-            } else if r.core.is_some()
-                && let Some(detail) = finest_detail_bounds
-            {
-                (1.0_f32, detail)
+                if let Some(detail) = coarsest_detail_bounds {
+                    ex |= 2;
+                    eb = detail;
+                }
+                (ex, eb, 0u32)
+            } else if r.core.is_some() {
+                if let Some(detail) = coarsest_detail_bounds {
+                    (2u32, detail, 1u32)
+                } else {
+                    (0u32, [0.0; 4], 1u32)
+                }
             } else {
-                (0.0_f32, [0.0; 4])
+                let idx = ready_details
+                    .iter()
+                    .position(|(id, _)| *id == r.id)
+                    .unwrap_or(0);
+                if let Some((_, finer_bounds)) = ready_details.get(idx + 1) {
+                    (2u32, *finer_bounds, 2 + idx as u32)
+                } else {
+                    (0u32, [0.0; 4], 2 + idx as u32)
+                }
             };
 
-            let forest_on = forest.is_some_and(|m| m.raster_id == r.id);
+            let forest_on = forest.is_some_and(|m| {
+                m.raster_id == r.id
+                    && self
+                        .tiles
+                        .get(&r.id)
+                        .is_some_and(|t| t.is_forest_ready(m.id))
+            });
             let u = UnifiedTerrainUniforms {
                 cam: proj.rtc_uniforms(tile_origin),
                 region: r.bounds,
@@ -539,7 +777,7 @@ impl UnifiedTerrainResources {
                     u32::from(coastlines) as f32,
                 ],
                 style: [
-                    contour_interval_m.max(1.0),
+                    contour_interval_m.max(0.5),
                     contour_width_px,
                     u32::from(contours) as f32,
                     u32::from(bathymetry) as f32,
@@ -555,10 +793,10 @@ impl UnifiedTerrainResources {
                 minor: minor_col,
                 exclude: exclude_bounds,
                 extra: [
-                    exclude_mode,
+                    exclude_flags as f32,
                     u32::from(r.core.is_some()) as f32,
                     1.0,
-                    0.0,
+                    lod_tier as f32 * 1.5e-6,
                 ],
             };
             queue.write_buffer(
@@ -599,10 +837,13 @@ impl UnifiedTerrainResources {
             pass.set_bind_group(1, &tile.bind_group, &[]);
             pass.draw(0..(cols + 1) * 2, 0..rows);
         }
+
+        any_pending
     }
 }
 
 pub struct UnifiedTerrainCallback {
+    pub ctx: egui::Context,
     pub proj: MapProjection,
     pub rasters: Vec<Arc<Raster>>,
     pub forest: Option<Arc<atlas_forest::Mask>>,
@@ -642,8 +883,9 @@ impl egui_wgpu::CallbackTrait for UnifiedTerrainCallback {
         };
         let color_view = color_view.clone();
         let depth_view = depth_view.clone();
+        let mut any_pending = false;
         if let Some(terrain) = resources.get_mut::<UnifiedTerrainResources>() {
-            terrain.encode_into_scene(
+            any_pending = terrain.encode_into_scene(
                 device,
                 queue,
                 encoder,
@@ -660,6 +902,9 @@ impl egui_wgpu::CallbackTrait for UnifiedTerrainCallback {
                 self.contour_width_px,
                 self.contour_interval_m,
             );
+        }
+        if any_pending {
+            self.ctx.request_repaint();
         }
         Vec::new()
     }

@@ -32,8 +32,8 @@ struct Uniforms {
     minor: vec4<f32>,
     // Exclude bbox (discard fragments covered by a finer child tile).
     exclude: vec4<f32>,
-    // x = exclude_mode (0 = none, 1 = bbox exclude, 2 = 5° tile_coverage mask),
-    // y = use_core_bounds (>0.5), z = height_scale_m_mult, w = 0.0
+    // x = exclude_flags (bit 0 = 5° tile_coverage mask, bit 1 = bbox exclude),
+    // y = use_core_bounds (>0.5), z = height_scale_m_mult, w = lod_depth_bias_ndc
     extra: vec4<f32>,
 }
 
@@ -120,33 +120,46 @@ fn vs_surface(@builtin(vertex_index) vertex: u32, @builtin(instance_index) row: 
     let displaced = rtc_displace_elevation(u.cam, local_sea_m, h * u.extra.z);
 
     var out: Vertex;
-    out.clip = rtc_project_clip(u.cam, displaced);
+    var clip = rtc_project_clip(u.cam, displaced);
+    // Tiny Reversed-Z tier nudge (+Z is nearer) prevents any seam Z-fighting
+    // between nested LOD tiles while remaining geometrically imperceptible.
+    clip.z = clip.z + u.extra.w * clip.w;
+    out.clip = clip;
     out.uv = uv;
     out.elevation = h;
     out.geo = geo;
     return out;
 }
 
-fn isoline(h: f32, interval: f32) -> f32 {
+fn isoline(h: f32, interval: f32, major_line: bool) -> f32 {
     let dh = fwidth(h);
     let level = h / interval;
     let width = max(fwidth(level), 0.00001);
     let distance = abs(fract(level + 0.5) - 0.5);
     let slope_mask = smoothstep(0.0002, 0.002, dh);
     let non_zero_level = step(0.5, abs(round(level)));
+    // Attenuate contours smoothly whenever steep terrain packs them closer
+    // than ~3-4 px apart, keeping major index contours slightly more persistent.
+    let density_fade = select(
+        smoothstep(0.45, 0.16, width),
+        smoothstep(0.68, 0.24, width),
+        major_line,
+    );
     return (1.0 - smoothstep(width * u.style.y * 0.2, width * (u.style.y * 0.5 + 0.6), distance))
-        * min(1.0, 0.6 / width)
+        * density_fade
         * slope_mask
         * non_zero_level;
 }
 
 @fragment
 fn fs_surface(v: Vertex) -> @location(0) vec4<f32> {
-    if u.extra.x > 1.5 {
+    let ex_flags = u32(round(max(u.extra.x, 0.0)));
+    if (ex_flags & 1u) != 0u {
         let lon = ((v.geo.x + 540.0) % 360.0);
         let cell = clamp(vec2<i32>(floor(vec2<f32>(lon, v.geo.y + 90.0) / 5.0)), vec2<i32>(0), vec2<i32>(71, 35));
         if textureLoad(tile_coverage, cell, 0).r > 0u { discard; }
-    } else if u.extra.x > 0.5 {
+    }
+    if (ex_flags & 2u) != 0u {
         let center = (u.exclude.x + u.exclude.z) * 0.5;
         let lon = center + ((v.geo.x - center + 540.0) % 360.0) - 180.0;
         if lon >= u.exclude.x && lon <= u.exclude.z && v.geo.y >= u.exclude.y && v.geo.y <= u.exclude.w {
@@ -155,9 +168,12 @@ fn fs_surface(v: Vertex) -> @location(0) vec4<f32> {
     }
 
     let pixel = max(vec2<f32>(1.0), fwidth(v.uv) * vec2<f32>(textureDimensions(heights)));
-    let interval = select(max(200.0, u.style.x), u.style.x, v.elevation >= 0.0);
-    let minor = isoline(v.elevation, interval);
-    let major = isoline(v.elevation, max(50.0, interval * 10.0));
+    let land_interval = max(u.style.x, 0.5);
+    let bathy_interval = max(200.0, land_interval);
+    let interval = select(bathy_interval, land_interval, v.elevation >= 0.0);
+    let major_mult = select(5.0, 2.0, interval >= 1000.0);
+    let minor = isoline(v.elevation, interval, false);
+    let major = isoline(v.elevation, max(2.5, interval * major_mult), true);
     let dh = fwidth(v.elevation);
     let coast = (1.0 - smoothstep(max(dh * 0.2, 0.001), max(dh, 0.002), abs(v.elevation)))
         * step(0.001, dh)

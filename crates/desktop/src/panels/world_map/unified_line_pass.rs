@@ -216,15 +216,27 @@ impl UnifiedLineResources {
         }
     }
 
-    pub fn ensure_uploaded(&mut self, device: &wgpu::Device, batch: &RtcLineBatch) {
-        self.frame_counter = self.frame_counter.wrapping_add(1);
+    /// Upload `batch` to GPU if not already resident, respecting `upload_budget`.
+    /// Returns `true` if the batch is still pending upload (deferred to next frame).
+    pub fn ensure_uploaded(
+        &mut self,
+        device: &wgpu::Device,
+        batch: &RtcLineBatch,
+        upload_budget: &mut usize,
+        uploaded_any: &mut bool,
+    ) -> bool {
         let needs_upload = self
             .batches
             .get(&batch.key)
             .is_none_or(|c| c.version != batch.version);
         if needs_upload {
-            let max_buf = device.limits().max_buffer_size.min(128 << 20) as usize;
             let stride = std::mem::size_of::<RtcSegmentInstance>();
+            let bytes = batch.segments.len() * stride;
+            if *uploaded_any && bytes > *upload_budget {
+                // Defer to next frame so main-thread GPU buffer creation stays bounded.
+                return true;
+            }
+            let max_buf = device.limits().max_buffer_size.min(128 << 20) as usize;
             let per_chunk = (max_buf / stride).max(1);
             let buffers = batch
                 .segments
@@ -246,13 +258,14 @@ impl UnifiedLineResources {
                     last_used_frame: self.frame_counter,
                 },
             );
-        } else if let Some(entry) = self.batches.get_mut(&batch.key) {
-            entry.last_used_frame = self.frame_counter;
-        }
-        // Evict stale batches if cache grows large.
-        if self.batches.len() > 768 {
-            let cutoff = self.frame_counter.saturating_sub(240);
-            self.batches.retain(|_, v| v.last_used_frame >= cutoff);
+            *upload_budget = upload_budget.saturating_sub(bytes);
+            *uploaded_any = true;
+            false
+        } else {
+            if let Some(entry) = self.batches.get_mut(&batch.key) {
+                entry.last_used_frame = self.frame_counter;
+            }
+            false
         }
     }
 
@@ -265,20 +278,29 @@ impl UnifiedLineResources {
         depth_view: &wgpu::TextureView,
         proj: &MapProjection,
         batches: &[RtcLineBatch],
-    ) {
+    ) -> bool {
         if batches.is_empty() {
-            return;
+            return false;
         }
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         let count = batches.len().min(MAX_BATCHES_PER_FRAME);
         let eye_unit = proj.eye_ecef.normalize_or(proj.target_up);
         let tanaka = if crate::theme::tanaka_contours() { 1.0 } else { 0.0 };
         let abyss = if crate::theme::is_abyss() { 1.0 } else { 0.0 };
+        let mut upload_budget = crate::gpu_config::settings()
+            .upload_bytes
+            .clamp(2 << 20, 8 << 20);
+        let mut uploaded_any = false;
+        let mut any_deferred = false;
 
         for (slot, batch) in batches.iter().take(count).enumerate() {
             if batch.segments.is_empty() {
                 continue;
             }
-            self.ensure_uploaded(device, batch);
+            if self.ensure_uploaded(device, batch, &mut upload_budget, &mut uploaded_any) {
+                any_deferred = true;
+                continue;
+            }
             let (pal_on, maj_col, min_col) = match batch.palette_override {
                 Some((maj, min)) => (1.0, maj, min),
                 None => (0.0, [0.0; 4], [0.0; 4]),
@@ -309,6 +331,12 @@ impl UnifiedLineResources {
             );
         }
 
+        // Evict only truly cold batches after touching all active batches.
+        if self.batches.len() > 768 {
+            let cutoff = self.frame_counter.saturating_sub(240);
+            self.batches.retain(|_, v| v.last_used_frame >= cutoff);
+        }
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("unified_lines_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -332,7 +360,8 @@ impl UnifiedLineResources {
         });
         pass.set_pipeline(&self.pipeline);
         for (slot, batch) in batches.iter().take(count).enumerate() {
-            let Some(cached) = self.batches.get(&batch.key) else {
+            let Some(cached) = self.batches.get(&batch.key).filter(|c| c.version == batch.version)
+            else {
                 continue;
             };
             let offset = (slot as u32) * (UNIFORM_STRIDE as u32);
@@ -342,10 +371,12 @@ impl UnifiedLineResources {
                 pass.draw(0..4, 0..*instance_count);
             }
         }
+        any_deferred
     }
 }
 
 pub struct UnifiedLineCallback {
+    pub ctx: egui::Context,
     pub proj: MapProjection,
     pub batches: Vec<RtcLineBatch>,
 }
@@ -378,8 +409,9 @@ impl egui_wgpu::CallbackTrait for UnifiedLineCallback {
         // Clone TextureViews (Arc-backed in wgpu) so we can borrow UnifiedLineResources mutably.
         let color_view = color_view.clone();
         let depth_view = depth_view.clone();
+        let mut any_deferred = false;
         if let Some(lines) = resources.get_mut::<UnifiedLineResources>() {
-            lines.encode_into_scene(
+            any_deferred = lines.encode_into_scene(
                 device,
                 queue,
                 encoder,
@@ -388,6 +420,9 @@ impl egui_wgpu::CallbackTrait for UnifiedLineCallback {
                 &self.proj,
                 &self.batches,
             );
+        }
+        if any_deferred {
+            self.ctx.request_repaint();
         }
         Vec::new()
     }
