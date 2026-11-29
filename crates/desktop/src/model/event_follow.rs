@@ -1,6 +1,6 @@
-//! Ranked event touring and smooth camera motion for the live-event idle mode.
+//! Ranked event touring and continuous 3D orbital camera choreography for Follow Events.
 use super::convergence::StopDirective;
-use super::{EventRecord, GeoPoint, GlobeViewState};
+use super::{ActiveBody, EventRecord, GeoPoint, GlobeViewState, MIN_CAMERA_RANGE_M};
 use crate::settings_store::{
     DEFAULT_EVENT_FOLLOW_DWELL_SECONDS, normalize_event_follow_dwell_seconds,
 };
@@ -10,11 +10,15 @@ use event_tour::EventTour;
 
 const MAX_FLIGHT_SECONDS: f64 = 10.0;
 const MIN_FLIGHT_SECONDS: f64 = 0.65;
-const ORBIT_RATE: f64 = 0.035;
 const LABEL_FADE_IN_SECONDS: f64 = 0.45;
 const LABEL_FADE_OUT_SECONDS: f64 = 0.25;
-const MAX_DWELL_LOG_ZOOM_DRIFT: f64 = 0.18;
-// Latitude, unwrapped longitude, log zoom, local yaw, local pitch.
+const MIN_LANDING_RANGE_M: f64 = 14_000.0;
+const MAX_LANDING_RANGE_M: f64 = 280_000.0;
+const MIN_TILT_RAD: f64 = 0.24;
+const MAX_TILT_RAD: f64 = 1.06;
+
+/// Continuous 5-axis unified 3D camera pose:
+/// `[target_lat_deg, unwrapped_target_lon_deg, ln(range_m), heading_rad, tilt_rad]`.
 type Pose = [f64; 5];
 
 pub struct EventFollow {
@@ -35,14 +39,25 @@ impl Default for EventFollow {
 struct Flight {
     started: f64,
     duration: f64,
-    local: bool,
     start: Pose,
     end: Pose,
     initial_velocity: Pose,
     final_velocity: Pose,
-    wide_zoom: f64,
+    cruise_ln_range: f64,
+    cruise_tilt: f64,
     zoom_out: bool,
     orbit_center: GeoPoint,
+    orbit_rate: f64,
+    range_drift_amp: f64,
+    range_drift_rate: f64,
+    range_wave_amp: f64,
+    omega_r: f64,
+    tilt_wave_amp: f64,
+    omega_t: f64,
+    pan_lat_amp: f64,
+    pan_lon_amp: f64,
+    omega_lat: f64,
+    omega_lon: f64,
     departure_label_opacity: f32,
     directive: StopDirective,
 }
@@ -78,15 +93,20 @@ impl EventFollow {
         self.enabled && self.flight.is_some()
     }
 
-    /// The committed landing pose is stable even when a feed refresh moves a story.
+    /// Committed destination `(center, equivalent_local_zoom)` while in transit
+    /// so terrain/contour caches can pre-warm the arrival region ahead of landing.
     pub(crate) fn local_landing(&self, now: f64) -> Option<(GeoPoint, f32)> {
         let flight = self.flight.as_ref()?;
-        (self.enabled && flight.local && now < flight.started + flight.duration)
-            .then(|| (flight.orbit_center, flight.end[2].exp() as f32))
+        (self.enabled && now < flight.started + flight.duration).then(|| {
+            (
+                flight.orbit_center,
+                local_zoom_for_range(flight.end[2].exp()),
+            )
+        })
     }
 
-    /// Regional cards appear only after arrival at the flight's destination
-    /// zoom. Capture their current alpha on departure to fade out continuously,
+    /// Regional cards appear only after arrival at the flight's destination.
+    /// Capture their current alpha on departure to fade out continuously,
     /// including when a new event interrupts an unfinished fade.
     pub fn event_label_opacity(&self, now: f64) -> f32 {
         let Some(flight) = self.flight.as_ref().filter(|_| self.enabled) else {
@@ -240,8 +260,14 @@ impl EventFollow {
             if self.flight.is_none() {
                 self.velocity = view_velocity(view);
             }
-            let mut flight =
-                Flight::new_with_directive(view, self.velocity, event.location, now, directive);
+            let mut flight = Flight::new_with_directive(
+                view,
+                self.velocity,
+                &event.id,
+                event.location,
+                now,
+                directive,
+            );
             flight.departure_label_opacity = self.event_label_opacity(now);
             self.flight = Some(flight);
             let id = event.id.clone();
@@ -256,85 +282,57 @@ impl EventFollow {
 }
 
 fn pose(view: &GlobeViewState) -> Pose {
-    let center = if view.local_mode {
-        view.local_center
-    } else {
-        view.globe_center_latlon()
-    };
+    let max_range = GlobeViewState::max_range_for_body(ActiveBody::Earth.radius_m());
     [
-        center.lat as f64,
-        center.lon as f64,
-        (if view.local_mode {
-            view.local_zoom
-        } else {
-            view.zoom
-        })
-        .ln() as f64,
-        view.local_yaw as f64,
-        view.local_pitch as f64,
+        view.target_lat.clamp(-89.5, 89.5),
+        view.target_lon,
+        view.range_m.clamp(MIN_CAMERA_RANGE_M, max_range).ln(),
+        view.heading as f64,
+        view.tilt as f64,
     ]
 }
 
 fn view_velocity(view: &GlobeViewState) -> Pose {
-    if view.local_mode {
-        let center = view.local_center;
-        let pole = super::polar::pole_for(center.lat);
-        // Estimate angular motion over one second in the local ground chart.
-        // The instantaneous longitude derivative is undefined at the pole.
-        let (lat_rate, lon_rate) = if pole == 0.0 {
-            (view.vel_local_lat, view.vel_local_lon)
-        } else {
-            let next = super::polar::location(
-                pole, center, egui::vec2(view.vel_local_lon, view.vel_local_lat));
-            (next.lat - center.lat, next.lon - center.lon)
-        };
-        [
-            lat_rate as f64,
-            lon_rate as f64,
-            0.0,
-            view.vel_local_yaw as f64,
-            view.vel_local_pitch as f64,
-        ]
-    } else {
-        [
-            view.vel_pitch.to_degrees() as f64,
-            view.vel_yaw.to_degrees() as f64,
-            0.0,
-            0.0,
-            0.0,
-        ]
-    }
+    let (sh, ch) = (view.heading as f64).sin_cos();
+    let north_m = view.vel_pan_up_m * ch - view.vel_pan_right_m * sh;
+    let east_m = view.vel_pan_up_m * sh + view.vel_pan_right_m * ch;
+    let cos_lat = view.target_lat.to_radians().cos().abs().max(0.15);
+    [
+        north_m / 111_320.0,
+        east_m / (111_320.0 * cos_lat),
+        0.0,
+        view.vel_heading as f64,
+        view.vel_tilt as f64,
+    ]
 }
 
 fn apply(view: &mut GlobeViewState, p: Pose) {
-    let lat = if view.local_mode {
-        p[0].clamp(-90.0, 90.0)
-    } else {
-        p[0].clamp(-85.0, 85.0)
-    };
+    let radius_m = ActiveBody::Earth.radius_m();
+    let max_range = GlobeViewState::max_range_for_body(radius_m);
+    let lat = p[0].clamp(-89.5, 89.5);
     let lon = wrap(p[1]);
-    let center = GeoPoint {
-        lat: lat as f32,
-        lon: lon as f32,
-    };
+    let range_m = p[2].exp().clamp(MIN_CAMERA_RANGE_M, max_range);
+    let max_tilt = GlobeViewState::max_tilt_for_range(range_m, radius_m) as f64;
+    let tilt = p[4].clamp(0.0, max_tilt);
+
     view.target_lat = lat;
     view.target_lon = lon;
-    view.local_center = center;
-    view.yaw = center.lon.to_radians() - std::f32::consts::FRAC_PI_2;
-    view.pitch = center.lat.to_radians();
-    if view.local_mode {
-        view.local_zoom = p[2].exp().clamp(1.0, 60.0) as f32;
-        view.local_yaw = p[3] as f32;
-        view.local_pitch = (p[4] as f32).clamp(0.0, super::LOCAL_MAX_TILT);
-        view.heading = view.local_yaw;
-        view.tilt = view.local_pitch;
-        view.range_m = GlobeViewState::range_for_legacy_local_zoom(view.local_zoom);
+    view.range_m = range_m;
+    view.heading = p[3] as f32;
+    view.tilt = tilt as f32;
+    view.sync_legacy_from_unified();
+}
+
+fn local_zoom_for_range(range_m: f64) -> f32 {
+    let half_m = range_m * 19.0_f64.to_radians().tan();
+    let half_deg = (half_m / 111_320.0) as f32;
+    if half_deg >= 4.5 {
+        1.0
+    } else if half_deg <= 0.005 {
+        60.0
     } else {
-        view.zoom = p[2].exp().clamp(0.6, 50.0) as f32;
-        view.range_m = GlobeViewState::range_for_legacy_globe_zoom(
-            view.zoom,
-            super::ActiveBody::Earth.radius_m(),
-        );
+        let t = ((4.5_f32.ln() - half_deg.ln()) / (4.5_f32.ln() - 0.005_f32.ln())).clamp(0.0, 1.0);
+        (1.0_f32.ln() + t * (60.0_f32.ln() - 1.0_f32.ln())).exp()
     }
 }
 
@@ -342,89 +340,192 @@ fn wrap(lon: f64) -> f64 {
     (lon + 180.0).rem_euclid(360.0) - 180.0
 }
 
+fn stop_hash(seed_id: &str, loc: GeoPoint) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in seed_id.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for bits in [loc.lat.to_bits(), loc.lon.to_bits()] {
+        h ^= u64::from(bits);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn hash_unit(h: u64, shift: u32) -> f64 {
+    (((h >> shift) & 0xffff) as f64) / 65_536.0
+}
+
 impl Flight {
     #[cfg(test)]
     fn new(view: &GlobeViewState, velocity: Pose, location: GeoPoint, now: f64) -> Self {
-        Self::new_with_directive(view, velocity, location, now, StopDirective::default())
+        Self::new_with_directive(
+            view,
+            velocity,
+            "test-stop",
+            location,
+            now,
+            StopDirective::default(),
+        )
     }
 
     fn new_with_directive(
         view: &GlobeViewState,
         velocity: Pose,
+        seed_id: &str,
         location: GeoPoint,
         now: f64,
         mut directive: StopDirective,
     ) -> Self {
-        directive.globe_zoom = directive.globe_zoom.clamp(1.0, 50.0);
-        directive.local_zoom = directive.local_zoom.clamp(1.0, 60.0);
-        directive.local_pitch = directive.local_pitch.clamp(0.0, super::LOCAL_MAX_TILT as f64);
-        directive.orbit_radius_deg = directive.orbit_radius_deg.clamp(0.2, 2.5);
+        directive.landing_range_m = directive
+            .landing_range_m
+            .clamp(MIN_LANDING_RANGE_M, MAX_LANDING_RANGE_M);
+        directive.local_pitch = directive.local_pitch.clamp(0.35, 1.02);
         directive.dwell_multiplier = directive.dwell_multiplier.clamp(0.5, 2.0);
-        directive.dwell_zoom_drift = directive.dwell_zoom_drift.clamp(-0.02, 0.02);
 
         let start = pose(view);
-        let local = view.local_mode;
         let center = GeoPoint {
-            lat: if local {
-                location.lat
-            } else {
-                location.lat.clamp(-84.0, 84.0)
-            },
+            lat: location.lat.clamp(-89.5, 89.5),
             lon: location.lon,
         };
         let lat = center.lat as f64;
         let lon = start[1] + wrap(center.lon as f64 - start[1]);
-        let distance = ((lat - start[0]).powi(2)
-            + ((lon - start[1]) * ((lat + start[0]) * 0.5).to_radians().cos()).powi(2))
-        .sqrt();
+
+        // Deterministic per-stop cinematic variety: altitude profile, orbit
+        // direction, viewing angle, and gentle regional pan drift.
+        let h = stop_hash(seed_id, center);
+        let u0 = hash_unit(h, 0);
+        let u1 = hash_unit(h, 16);
+        let u2 = hash_unit(h, 32);
+        let u3 = hash_unit(h, 48);
+
+        let base_range = directive.landing_range_m;
+        let (landing_range_m, range_drift_amp, range_drift_rate, range_wave_amp, omega_r) =
+            match h % 3 {
+                // Profile 0 — Establishing Dive: arrive with regional context, then
+                // smoothly dive down into crisp tactical terrain detail.
+                0 => {
+                    let r = (base_range * (1.15 + 0.35 * u0))
+                        .clamp(28_000.0, MAX_LANDING_RANGE_M);
+                    let drift_amp = -(0.52 + 0.36 * u1);
+                    let drift_rate = -(0.042 + 0.020 * u2);
+                    let wave_amp = -(0.14 + 0.08 * u3);
+                    (r, drift_amp, drift_rate, wave_amp, 0.13)
+                }
+                // Profile 1 — Close-In Pull-Back Reveal: arrive tight over the event
+                // and smoothly climb out to reveal the surrounding valley & coastline.
+                1 => {
+                    let r = (base_range * (0.42 + 0.24 * u0))
+                        .clamp(MIN_LANDING_RANGE_M, 105_000.0);
+                    let drift_amp = 0.62 + 0.34 * u1;
+                    let drift_rate = 0.042 + 0.020 * u2;
+                    let wave_amp = 0.12 + 0.07 * u3;
+                    (r, drift_amp, drift_rate, wave_amp, 0.12)
+                }
+                // Profile 2 — Multi-Height Orbital Wave: arrive mid-altitude and
+                // gracefully swoop across low and high heights as the camera orbits.
+                _ => {
+                    let r = (base_range * (0.75 + 0.35 * u0))
+                        .clamp(20_000.0, 210_000.0);
+                    let drift_amp = (u1 - 0.5) * 0.40;
+                    let drift_rate = drift_amp * 0.05;
+                    let wave_sign = if u2 < 0.5 { -1.0 } else { 1.0 };
+                    let wave_amp = wave_sign * (0.34 + 0.16 * u3);
+                    (r, drift_amp, drift_rate, wave_amp, 0.15)
+                }
+            };
+
+        // Orbit heading rate & fresh arrival azimuth (alternating CW/CCW across stops).
+        let orbit_dir = if (h >> 7) & 1 == 0 { 1.0 } else { -1.0 };
+        let orbit_rate = orbit_dir * (0.055 + 0.032 * u1);
+        let approach_swing = orbit_dir * (0.45 + 1.05 * u2);
+
+        // Varied oblique viewing angle, coupled inversely with the height wave so
+        // diving low tilts into dramatic 3D terrain relief while climbing tilts steeper.
+        let landing_tilt = (directive.local_pitch + (u3 - 0.5) * 0.26).clamp(0.42, 0.96);
+        let tilt_margin = (landing_tilt - MIN_TILT_RAD)
+            .min(MAX_TILT_RAD - landing_tilt)
+            .max(0.06);
+        let tilt_sign = if range_wave_amp < 0.0 { 1.0 } else { -1.0 };
+        let tilt_wave_amp = tilt_sign * (0.14 + 0.10 * u0).min(tilt_margin);
+        let omega_t = 0.14;
+
+        // Gentle regional Lissajous pan drift around the event, scaled to landing
+        // span and tapered cleanly near the poles.
+        let half_deg = (landing_range_m * 0.3443 / 111_320.0).clamp(0.015, 1.5);
+        let polar_scale = ((84.0 - lat.abs()) / 8.0).clamp(0.0, 1.0);
+        let pan_lat_amp = (half_deg * (0.09 + 0.06 * u2)).min(0.32) * polar_scale;
+        let pan_lon_amp =
+            (pan_lat_amp / lat.to_radians().cos().abs().max(0.20)).min(0.55) * polar_scale;
+        let omega_lat = 0.085;
+        let omega_lon = 0.058;
+
         let mut end = [
             lat,
             lon,
-            if local {
-                directive.local_zoom.ln()
-            } else {
-                directive.globe_zoom.ln()
-            },
-            start[3],
-            if local {
-                directive.local_pitch
-            } else {
-                start[4]
-            },
+            landing_range_m.ln(),
+            start[3] + approach_swing,
+            landing_tilt,
         ];
-        // Size the travel from the camera's current position to its arrival
-        // pose, not from the previous event's coordinates (retargets can happen
-        // anywhere along a flight or orbit).
-        if !local {
-            end[0] += directive.orbit_radius_deg;
-        }
         let duration = flight_duration(start, end);
-        if local {
-            end[3] = start[3] + ORBIT_RATE * duration;
-        }
-        let mut final_velocity = [0.0; 5];
-        final_velocity[2] = directive.dwell_zoom_drift;
-        if local {
-            final_velocity[3] = ORBIT_RATE;
+        // Add subtle pre-roll into the dwell heading so arrival sweeps effortlessly into orbit.
+        end[3] += orbit_rate * duration * 0.5;
+
+        let final_velocity = [
+            pan_lat_amp * omega_lat,
+            pan_lon_amp * omega_lon,
+            range_drift_rate + range_wave_amp * omega_r,
+            orbit_rate,
+            tilt_wave_amp * omega_t,
+        ];
+
+        // High-altitude cruise arc proportional to great-circle hop distance:
+        // short hops stay close to the terrain; continental/transoceanic hops pull
+        // smoothly out to orbital overview and flatten tilt before diving in.
+        let km = great_circle_km(start[0], start[1], end[0], end[1]);
+        let max_range = GlobeViewState::max_range_for_body(ActiveBody::Earth.radius_m());
+        let start_range = start[2].exp();
+        let high_endpoint = start_range.max(landing_range_m);
+        let zoom_out = km > 40.0;
+        let cruise_range = if zoom_out {
+            (km * 1_650.0)
+                .max(high_endpoint * 1.45)
+                .clamp(high_endpoint, max_range * 0.65)
         } else {
-            final_velocity[1] =
-                directive.orbit_radius_deg / lat.to_radians().cos().max(0.15) * ORBIT_RATE;
-        }
-        let excursion = (distance / if local { 8.0 } else { 70.0 }).clamp(0.0, 1.0);
-        let near_zoom = start[2].min(end[2]);
-        let wide_zoom =
-            near_zoom + ((if local { 1.0f64 } else { 0.8f64 }).ln() - near_zoom) * excursion;
+            high_endpoint
+        };
+        let cruise_tilt = if zoom_out {
+            let max_apex_tilt =
+                GlobeViewState::max_tilt_for_range(cruise_range, ActiveBody::Earth.radius_m())
+                    as f64;
+            (start[4].min(end[4]) * 0.35).clamp(0.0, max_apex_tilt.min(0.22))
+        } else {
+            end[4]
+        };
+
         Self {
             started: now,
             duration,
-            local,
             start,
             end,
             initial_velocity: velocity,
             final_velocity,
-            wide_zoom,
-            zoom_out: excursion > 0.05,
+            cruise_ln_range: cruise_range.ln(),
+            cruise_tilt,
+            zoom_out,
             orbit_center: center,
+            orbit_rate,
+            range_drift_amp,
+            range_drift_rate,
+            range_wave_amp,
+            omega_r,
+            tilt_wave_amp,
+            omega_t,
+            pan_lat_amp,
+            pan_lon_amp,
+            omega_lat,
+            omega_lon,
             departure_label_opacity: 0.0,
             directive,
         }
@@ -436,27 +537,44 @@ impl Flight {
             let t = elapsed - self.duration;
             let mut p = self.end;
             let mut v = [0.0; 5];
-            if self.directive.dwell_zoom_drift != 0.0 {
-                // Smooth C¹ bounded zoom push: derivative at t=0 equals dwell_zoom_drift.
-                let u = self.directive.dwell_zoom_drift * t / MAX_DWELL_LOG_ZOOM_DRIFT;
+
+            // Gentle regional Lissajous pan around the event.
+            let ph_lat = self.omega_lat * t;
+            let ph_lon = self.omega_lon * t;
+            p[0] = self.end[0] + self.pan_lat_amp * ph_lat.sin();
+            v[0] = self.pan_lat_amp * self.omega_lat * ph_lat.cos();
+            p[1] = self.end[1] + self.pan_lon_amp * ph_lon.sin();
+            v[1] = self.pan_lon_amp * self.omega_lon * ph_lon.cos();
+
+            // Multi-height exploration: bounded smooth drift + height wave (exact C¹ at t=0).
+            let mut ln_r = self.end[2];
+            let mut v_ln_r = 0.0;
+            if self.range_drift_amp.abs() > 1e-6 && self.range_drift_rate.abs() > 1e-9 {
+                let u = self.range_drift_rate * t / self.range_drift_amp;
                 let th = u.tanh();
-                p[2] = self.end[2] + MAX_DWELL_LOG_ZOOM_DRIFT * th;
-                v[2] = self.directive.dwell_zoom_drift * (1.0 - th * th);
+                ln_r += self.range_drift_amp * th;
+                v_ln_r += self.range_drift_rate * (1.0 - th * th);
             }
-            if self.local {
-                p[3] += ORBIT_RATE * t;
-                v[3] = ORBIT_RATE;
-            } else {
-                let r = self.directive.orbit_radius_deg;
-                let phase = ORBIT_RATE * t;
-                let r_lon = r / (self.orbit_center.lat as f64).to_radians().cos().max(0.15);
-                p[0] = self.orbit_center.lat as f64 + r * phase.cos();
-                p[1] = self.end[1] + r_lon * phase.sin();
-                v[0] = -r * ORBIT_RATE * phase.sin();
-                v[1] = r_lon * ORBIT_RATE * phase.cos();
+            if self.range_wave_amp.abs() > 1e-6 {
+                let ph_r = self.omega_r * t;
+                ln_r += self.range_wave_amp * ph_r.sin();
+                v_ln_r += self.range_wave_amp * self.omega_r * ph_r.cos();
             }
+            p[2] = ln_r;
+            v[2] = v_ln_r;
+
+            // Continuous 360° heading orbit around the region.
+            p[3] = self.end[3] + self.orbit_rate * t;
+            v[3] = self.orbit_rate;
+
+            // Dynamic viewing-angle sweep coupled with height changes.
+            let ph_t = self.omega_t * t;
+            p[4] = self.end[4] + self.tilt_wave_amp * ph_t.sin();
+            v[4] = self.tilt_wave_amp * self.omega_t * ph_t.cos();
+
             return (p, v);
         }
+
         let mut p = [0.0; 5];
         let mut v = [0.0; 5];
         for i in 0..5 {
@@ -470,11 +588,11 @@ impl Flight {
             );
         }
         if self.zoom_out {
-            let widen_seconds = self.duration * 0.3;
-            (p[2], v[2]) = if elapsed < widen_seconds {
+            let widen_seconds = self.duration * 0.32;
+            let (r_val, r_vel) = if elapsed < widen_seconds {
                 curve(
                     self.start[2],
-                    self.wide_zoom,
+                    self.cruise_ln_range,
                     self.initial_velocity[2],
                     0.0,
                     elapsed,
@@ -482,7 +600,7 @@ impl Flight {
                 )
             } else {
                 curve(
-                    self.wide_zoom,
+                    self.cruise_ln_range,
                     self.end[2],
                     0.0,
                     self.final_velocity[2],
@@ -490,26 +608,54 @@ impl Flight {
                     self.duration - widen_seconds,
                 )
             };
+            p[2] = r_val;
+            v[2] = r_vel;
+
+            let (t_val, t_vel) = if elapsed < widen_seconds {
+                curve(
+                    self.start[4],
+                    self.cruise_tilt,
+                    self.initial_velocity[4],
+                    0.0,
+                    elapsed,
+                    widen_seconds,
+                )
+            } else {
+                curve(
+                    self.cruise_tilt,
+                    self.end[4],
+                    0.0,
+                    self.final_velocity[4],
+                    elapsed - widen_seconds,
+                    self.duration - widen_seconds,
+                )
+            };
+            p[4] = t_val;
+            v[4] = t_vel;
         }
         (p, v)
     }
 }
 
-/// Great-circle distance makes nearby/date-line/polar hops quick. A modest
-/// allowance for large zoom changes keeps an initial close-by approach smooth.
-fn flight_duration(start: Pose, end: Pose) -> f64 {
-    let lat0 = start[0].to_radians();
-    let lat1 = end[0].to_radians();
+fn great_circle_km(lat0_deg: f64, lon0_deg: f64, lat1_deg: f64, lon1_deg: f64) -> f64 {
+    let lat0 = lat0_deg.to_radians();
+    let lat1 = lat1_deg.to_radians();
     let dlat = lat1 - lat0;
-    let dlon = wrap(end[1] - start[1]).to_radians();
+    let dlon = wrap(lon1_deg - lon0_deg).to_radians();
     let h = ((dlat * 0.5).sin().powi(2) + lat0.cos() * lat1.cos() * (dlon * 0.5).sin().powi(2))
         .clamp(0.0, 1.0);
-    let km = 2.0 * 6371.0 * h.sqrt().asin();
+    2.0 * 6371.0 * h.sqrt().asin()
+}
+
+/// Great-circle distance makes nearby/date-line/polar hops quick. A modest
+/// allowance for large altitude changes keeps an initial close-by dive smooth.
+fn flight_duration(start: Pose, end: Pose) -> f64 {
+    let km = great_circle_km(start[0], start[1], end[0], end[1]);
     let travel =
         MIN_FLIGHT_SECONDS + (MAX_FLIGHT_SECONDS - MIN_FLIGHT_SECONDS) * (km / 6000.0).sqrt();
-    let zoom = (end[2] - start[2]).abs() * 0.65;
+    let altitude = (end[2] - start[2]).abs() * 0.55;
     travel
-        .max(zoom)
+        .max(altitude)
         .clamp(MIN_FLIGHT_SECONDS, MAX_FLIGHT_SECONDS)
 }
 

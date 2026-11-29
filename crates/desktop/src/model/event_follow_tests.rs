@@ -39,7 +39,11 @@ fn local_landing_tracks_the_committed_flight_until_arrival() {
         story.location.lon += 1.;
         follow.observe(&[story]);
         let duration = follow.flight.as_ref().unwrap().duration;
-        assert_eq!(follow.local_landing(duration / 2.), local.then_some((landing, 9.5)));
+        let prewarm = follow
+            .local_landing(duration / 2.)
+            .expect("unified follow always prewarms landing terrain");
+        assert_eq!(prewarm.0, landing);
+        assert!(prewarm.1 > 1.5, "expected crisp SRTM landing zoom, got {}", prewarm.1);
         assert!(follow.local_landing(duration).is_none());
         follow.release_camera();
         assert!(follow.local_landing(0.).is_none());
@@ -64,8 +68,11 @@ fn regional_cards_fade_only_after_arrival_and_disappear_during_wide_travel() {
             );
         }
         follow.tick(&mut view, arrival);
-        let zoom = if local { view.local_zoom } else { view.zoom };
-        assert!((zoom - if local { 9.5 } else { 35.0 }).abs() < 0.001);
+        assert!(
+            (MIN_LANDING_RANGE_M..=MAX_LANDING_RANGE_M).contains(&view.range_m),
+            "expected landing inside crisp SRTM range, got {} m",
+            view.range_m
+        );
         assert!((follow.event_label_opacity(arrival + 0.225) - 0.5).abs() < 0.001);
         assert_eq!(follow.event_label_opacity(arrival + 1.0), 1.0);
 
@@ -156,12 +163,12 @@ fn travel_time_scales_with_distance_and_never_exceeds_ten_seconds() {
             lon: 20.0,
         });
         view.local_mode = local;
-        // Start at cruising zoom so this isolates geographic travel time.
-        view.local_zoom = 9.5;
-        view.zoom = 35.0;
+        // Start near landing altitude so this isolates geographic travel time.
+        view.range_m = 72_000.0;
+        view.sync_legacy_from_unified();
         let destinations = [
             GeoPoint {
-                lat: if local { 10.001 } else { 9.201 },
+                lat: 10.001,
                 lon: 20.001,
             },
             GeoPoint {
@@ -177,7 +184,7 @@ fn travel_time_scales_with_distance_and_never_exceeds_ten_seconds() {
             .iter()
             .map(|&p| Flight::new(&view, [0.0; 5], p, 100.0))
             .collect();
-        assert!(flights[0].duration < 1.0);
+        assert!(flights[0].duration < 1.2);
         assert!(flights[0].duration < flights[1].duration);
         assert!(flights[1].duration < flights[2].duration);
         assert_eq!(flights[2].duration, MAX_FLIGHT_SECONDS);
@@ -216,13 +223,13 @@ fn date_line_uses_short_route_and_polar_orbits_stay_bounded() {
         );
         assert!((f.end[1] - f.start[1] - 2.0).abs() < 0.0001);
         assert!((f.sample(f.duration * 0.5).0[1].abs() - 180.0).abs() < 0.2);
-        for lat in [-90.0, 90.0] {
+        for lat in [-90.0_f32, 90.0] {
             let f = Flight::new(&view, [0.0; 5], GeoPoint { lat, lon: -1.0 }, 0.0);
             for t in 0..400 {
                 apply(&mut view, f.sample(t as f64).0);
-                assert!(view.local_center.lat.abs() <= if local { 90.0 } else { 85.0 });
-                if local && t as f64 >= f.duration {
-                    assert_eq!(view.local_center.lat, lat);
+                assert!(view.local_center.lat.abs() <= 89.5);
+                if t as f64 >= f.duration {
+                    assert!((view.local_center.lat - lat.clamp(-89.5, 89.5)).abs() < 1e-4);
                 }
                 assert!(view.local_center.lon.abs() <= 180.0);
             }
@@ -285,12 +292,12 @@ fn zoom_join_and_orbit_arrival_have_continuous_velocity() {
         ] {
             let f = Flight::new(&view, [0.0; 5], location, 0.0);
             assert!(f.zoom_out);
-            for t in [f.duration * 0.3, f.duration] {
+            for t in [f.duration * 0.32, f.duration] {
                 let (a, va) = f.sample(t - 0.00001);
                 let (b, vb) = f.sample(t + 0.00001);
                 for i in 0..5 {
-                    assert!((a[i] - b[i]).abs() < 0.002);
-                    assert!((va[i] - vb[i]).abs() < 0.002);
+                    assert!((a[i] - b[i]).abs() < 0.002, "pos jump axis {i}: {a:?} vs {b:?}");
+                    assert!((va[i] - vb[i]).abs() < 0.002, "vel jump axis {i}: {va:?} vs {vb:?}");
                 }
             }
         }
@@ -582,4 +589,71 @@ fn changing_dwell_updates_the_active_stop_without_restarting_it() {
     assert_eq!(follow.dwell_seconds(), 5);
     follow.set_dwell_seconds(u32::MAX);
     assert_eq!(follow.dwell_seconds(), 300);
+}
+
+#[test]
+fn follow_cinematography_varies_height_orbits_heading_and_sweeps_viewing_angle() {
+    let mut view = GlobeViewState::from_focus(GeoPoint {
+        lat: 41.3,
+        lon: 19.8,
+    });
+    let events = [
+        severity_event("albania", 4, 1),
+        severity_event("athens", 3, 2),
+        severity_event("naples", 2, 3),
+    ];
+    let mut follow = EventFollow::default();
+    follow.enable(&events);
+    follow.tick(&mut view, 0.0);
+
+    let arrival = follow.flight.as_ref().unwrap().duration;
+    let mut min_range = f64::INFINITY;
+    let mut max_range = 0.0_f64;
+    let mut min_tilt = f32::INFINITY;
+    let mut max_tilt = 0.0_f32;
+    let mut min_hdg = f32::INFINITY;
+    let mut max_hdg = f32::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+
+    for step in 0..=30 {
+        follow.tick(&mut view, arrival + step as f64);
+        min_range = min_range.min(view.range_m);
+        max_range = max_range.max(view.range_m);
+        min_tilt = min_tilt.min(view.tilt);
+        max_tilt = max_tilt.max(view.tilt);
+        min_hdg = min_hdg.min(view.heading);
+        max_hdg = max_hdg.max(view.heading);
+        min_lat = min_lat.min(view.target_lat);
+        max_lat = max_lat.max(view.target_lat);
+    }
+
+    // Never stuck at the old ~1,300 km / SPAN 959 km boundary!
+    assert!(
+        max_range < 450_000.0 && min_range < 180_000.0,
+        "expected crisp regional/tactical height, got [{min_range}, {max_range}]"
+    );
+    // Zooms dynamically across different heights during the dwell.
+    assert!(
+        max_range / min_range > 1.35,
+        "expected visible height variation during dwell, got ratio {}",
+        max_range / min_range
+    );
+    // Orbits heading substantially (>60° over 30 s).
+    assert!(
+        (max_hdg - min_hdg) > 1.0,
+        "expected orbital heading sweep, got {} rad",
+        max_hdg - min_hdg
+    );
+    // Changes viewing angle cleanly within oblique bounds.
+    assert!(
+        (max_tilt - min_tilt) > 0.15 && min_tilt >= 0.20 && max_tilt <= 1.10,
+        "expected dynamic viewing-angle sweep, got [{min_tilt}, {max_tilt}]"
+    );
+    // Gently drifts across the surrounding region while keeping the event in view.
+    assert!(
+        (max_lat - min_lat) > 0.005,
+        "expected gentle regional pan drift, got {} deg",
+        max_lat - min_lat
+    );
 }

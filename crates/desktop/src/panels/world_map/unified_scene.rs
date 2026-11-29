@@ -550,18 +550,33 @@ pub fn paint(
             //   Global (> 10°) -> Regional 400 m (-1, 4.2°..10°) -> SRTM 200 m (0, 2.4°..4.2°)
             //   -> SRTM/3DEP 100 m..0.5 m (1..=10, <= 2.4°).
             // Previously loaded coarser/finer buckets stay visible until replaced!
+            // Pre-warm the Follow Events landing region during transit so crisp
+            // high-resolution SRTM tiles are already resident on arrival.
+            let follow_landing = model.event_follow.local_landing(time).map(|(dest, zoom)| {
+                let arrival_zoom = local_terrain_scene::local_render_zoom(zoom).max(1.0);
+                let step = super::srtm_focus_cache::half_extent_for_zoom(arrival_zoom) * 0.45;
+                contour_asset::LandingRegion {
+                    tile: super::srtm_focus_cache::TileKey {
+                        zoom_bucket: super::srtm_focus_cache::zoom_bucket_for_zoom(arrival_zoom),
+                        lat_bucket: (dest.lat / step).round() as i32,
+                        lon_bucket: (dest.lon / step).round() as i32,
+                    },
+                    radius: 3,
+                }
+            });
             let mut local_srtm_tiles: Vec<RetainedTile> = Vec::new();
             if let Some((source_zoom, target_bucket)) =
                 earth_contour_tier(half_deg, model.globe_view.local_zoom)
             {
                 let center = proj.target_geo.to_f32();
+                let load_radius = if target_bucket == REGIONAL_BUCKET { 4 } else { 3 };
                 let load = contour_asset::load_srtm_lod_region(
                     selected_root,
-                    None,
+                    follow_landing,
                     center,
                     source_zoom,
                     source_zoom,
-                    3,
+                    load_radius,
                     painter.ctx().clone(),
                 );
                 let iter = load
@@ -581,11 +596,26 @@ pub fn paint(
                     });
                 local_srtm_tiles =
                     retain_and_select_tiles(ActiveBody::Earth, target_bucket, vis_f32_early, iter);
+            } else if let Some(landing) = follow_landing {
+                // Even while cruising at planetary altitude between distant events,
+                // keep the destination SRTM region warming in the background.
+                let (dest, zoom) = model.event_follow.local_landing(time).unwrap();
+                let arrival_zoom = local_terrain_scene::local_render_zoom(zoom).max(1.0);
+                let _ = contour_asset::load_srtm_lod_region(
+                    selected_root,
+                    Some(landing),
+                    dest,
+                    arrival_zoom,
+                    arrival_zoom,
+                    2,
+                    painter.ctx().clone(),
+                );
             }
 
-            // Keep global topo visible until regional/local tiles have loaded
-            // for the viewport (never clear global topo into a blank void!).
-            let need_global_topo = half_deg > 4.2 || local_srtm_tiles.is_empty();
+            // Draw global topo only at planetary scale (> 10°) or as a temporary
+            // fallback before regional/local SRTM tiles arrive — never overlap
+            // coarse low-res global polygons on top of loaded SRTM contours.
+            let need_global_topo = half_deg > 10.0 || local_srtm_tiles.is_empty();
             if need_global_topo
                 && let Some(topo) = contour_asset::load_global_topo(
                     selected_root,

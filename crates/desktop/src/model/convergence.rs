@@ -61,6 +61,9 @@ pub struct StopDirective {
     pub dwell_multiplier: f64,
     /// Gentle signed log-zoom push per second during dwell (C¹-matched on arrival).
     pub dwell_zoom_drift: f64,
+    /// Preferred unified 3D camera landing distance in metres (firmly inside crisp
+    /// high-res SRTM/3DEP terrain, never stuck in the coarse global overview band).
+    pub landing_range_m: f64,
 }
 
 impl Default for StopDirective {
@@ -68,10 +71,11 @@ impl Default for StopDirective {
         Self {
             globe_zoom: 35.0,
             local_zoom: 9.5,
-            local_pitch: 0.90,
-            orbit_radius_deg: 0.8,
+            local_pitch: 0.78,
+            orbit_radius_deg: 0.25,
             dwell_multiplier: 1.0,
             dwell_zoom_drift: 0.0,
+            landing_range_m: 72_000.0,
         }
     }
 }
@@ -153,18 +157,19 @@ impl ConvergenceCluster {
         let wide = self.footprint_km > 60.0 || self.quake_max_mag.is_some_and(|m| m >= 5.5);
         let urban_cams = self.camera_count >= 2 && self.footprint_km <= 35.0;
 
-        let (globe_zoom, local_zoom, local_pitch, orbit_radius_deg) = if wide {
+        let (globe_zoom, local_zoom, local_pitch, orbit_radius_deg, landing_range_m) = if wide {
             let spread = (self.footprint_km / 180.0).clamp(0.0, 1.0) as f64;
             (
                 (28.0 - 10.0 * spread).clamp(16.0, 30.0),
                 (7.8 - 2.3 * spread).clamp(5.0, 8.5),
-                0.82,
-                (0.95 + 0.45 * spread).clamp(0.85, 1.45),
+                0.66,
+                (0.30 + 0.25 * spread).clamp(0.25, 0.55),
+                (140_000.0 + 95_000.0 * spread).clamp(130_000.0, 240_000.0),
             )
         } else if urban_cams {
-            (41.0, 11.8, 0.98, 0.58)
+            (41.0, 11.8, 0.92, 0.12, 28_000.0)
         } else {
-            (35.0, 9.5, 0.90, 0.80)
+            (35.0, 9.5, 0.78, 0.22, 68_000.0)
         };
 
         // Longer dwell for multi-sensor convergences with cameras; brisker for thin advisories.
@@ -190,6 +195,7 @@ impl ConvergenceCluster {
             orbit_radius_deg,
             dwell_multiplier,
             dwell_zoom_drift,
+            landing_range_m,
         }
     }
 }

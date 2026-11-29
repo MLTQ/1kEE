@@ -100,21 +100,30 @@ impl RegionalRecap {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        // Smoothly widen and center before starting the one-minute clock.
+        // Smoothly widen, center, and ease tilt/heading toward nadir before starting the one-minute clock.
         let t = ((now - self.started) / FRAMING_SECONDS).clamp(0.0, 1.0) as f32;
         let t = t * t * (3.0 - 2.0 * t);
-        let origin = if self.saved_view.local_mode {
-            self.saved_view.local_center
-        } else {
-            self.saved_view.globe_center_latlon()
+        let origin = GeoPoint {
+            lat: self.saved_view.target_lat as f32,
+            lon: self.saved_view.target_lon as f32,
         };
         let center = self.region.center();
         let lon_delta = (center.lon - origin.lon + 180.0).rem_euclid(360.0) - 180.0;
+        let lat = origin.lat + (center.lat - origin.lat) * t;
+        let lon = (origin.lon + lon_delta * t + 180.0).rem_euclid(360.0) - 180.0;
+        let start_range = self.saved_view.range_m.max(super::MIN_CAMERA_RANGE_M);
+        let target_range = GlobeViewState::range_for_legacy_globe_zoom(
+            self.region.zoom(),
+            ActiveBody::Earth.radius_m(),
+        );
         view.local_mode = false;
-        view.focus_on(GeoPoint {
-            lat: origin.lat + (center.lat - origin.lat) * t,
-            lon: origin.lon + lon_delta * t,
-        });
+        view.target_lat = lat as f64;
+        view.target_lon = lon as f64;
+        view.range_m =
+            (start_range.ln() * (1.0 - t as f64) + target_range.ln() * (t as f64)).exp();
+        view.tilt = self.saved_view.tilt * (1.0 - t);
+        view.heading = self.saved_view.heading * (1.0 - t);
+        view.sync_legacy_from_unified();
         let start_zoom = if self.saved_view.local_mode {
             1.0
         } else {
@@ -326,10 +335,11 @@ impl AppModel {
                 super::convergence::StopDirective {
                     globe_zoom: 24.0,
                     local_zoom: 7.5,
-                    local_pitch: 0.82,
-                    orbit_radius_deg: 1.0,
+                    local_pitch: 0.72,
+                    orbit_radius_deg: 0.35,
                     dwell_multiplier: 1.0,
                     dwell_zoom_drift: 0.002,
+                    landing_range_m: 145_000.0,
                 }
             } else {
                 super::convergence::StopDirective::default()
