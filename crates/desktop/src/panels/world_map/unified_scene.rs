@@ -141,6 +141,68 @@ fn include_global_bathy(elev_m: f32, lod: u8) -> bool {
     }
 }
 
+/// Intermediate regional contour tier inserted between the coarsest global
+/// overview and dense SRTM bucket 0 (200 m). Uses existing bucket-0 tiles on
+/// disk, filtered to 400 m intervals with chord simplification and 2000 m major
+/// index contours so continental/regional views stay crisp and uncluttered.
+const REGIONAL_BUCKET: i32 = -1;
+
+/// Choose `(source_zoom, target_bucket)` for Earth vector contours from ground
+/// span: Global (`None`) -> Regional 400 m (`-1`) -> SRTM 200 m (`0`) ->
+/// SRTM/3DEP 100 m..0.5 m (`1..=10`).
+fn earth_contour_tier(half_deg: f32, local_zoom: f32) -> Option<(f32, i32)> {
+    if half_deg > 10.0 {
+        None
+    } else if half_deg > 4.2 {
+        Some((0.5, REGIONAL_BUCKET))
+    } else if half_deg > 2.4 {
+        Some((0.5, 0))
+    } else {
+        let rz = local_terrain_scene::local_render_zoom(local_zoom).max(1.0);
+        Some((rz, super::srtm_focus_cache::zoom_bucket_for_zoom(rz)))
+    }
+}
+
+fn bucket_include_elev(bucket: i32, elev_m: f32) -> bool {
+    if bucket == REGIONAL_BUCKET {
+        let e = elev_m.round() as i32;
+        e > 0 && e.rem_euclid(400) == 0
+    } else {
+        true
+    }
+}
+
+fn bucket_major_step_m(bucket: i32) -> f32 {
+    match bucket {
+        ..=-1 => 2_000.0,
+        0 => 1_000.0,
+        1 => 500.0,
+        2 => 250.0,
+        3 => 100.0,
+        4 => 50.0,
+        5..=7 => 25.0,
+        8 => 10.0,
+        9 => 5.0,
+        _ => 2.5,
+    }
+}
+
+fn bucket_min_chord_deg(bucket: i32) -> f32 {
+    match bucket {
+        ..=-1 => 0.008,
+        0 => 0.0025,
+        _ => 0.0,
+    }
+}
+
+fn is_major_contour(elev_m: f32, major_step_m: f32) -> bool {
+    if major_step_m <= 0.0 {
+        return false;
+    }
+    let ratio = elev_m / major_step_m;
+    (ratio - ratio.round()).abs() < 0.02
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cached_contour_batch(
     layer_tag: u64,
@@ -153,6 +215,7 @@ fn cached_contour_batch(
     alpha: f32,
     extra_radial_m: f32,
     depth_bias_ndc: f32,
+    min_chord_deg: f32,
     include_fn: impl Fn(&ContourPath) -> bool,
     color_fn: impl Fn(&ContourPath) -> (egui::Color32, bool),
 ) -> Option<RtcLineBatch> {
@@ -186,6 +249,7 @@ fn cached_contour_batch(
         .map(|p| geo_to_ecef(p.lat as f64, p.lon as f64, 0.0, radius_m))
         .unwrap_or(DVec3::X * radius_m);
 
+    let min_chord_sq = min_chord_deg * min_chord_deg;
     let mut segs = Vec::new();
     for contour in contours.iter() {
         if !include_fn(contour) {
@@ -193,17 +257,41 @@ fn cached_contour_batch(
         }
         let (col, major) = color_fn(contour);
         let elev = if use_elevation { contour.elevation_m } else { 0.0 };
-        for pair in contour.points.windows(2) {
-            if !pair[0].lat.is_finite()
-                || !pair[0].lon.is_finite()
-                || !pair[1].lat.is_finite()
-                || !pair[1].lon.is_finite()
-            {
-                continue;
+        if min_chord_sq <= 0.0 {
+            for pair in contour.points.windows(2) {
+                if !pair[0].lat.is_finite()
+                    || !pair[0].lon.is_finite()
+                    || !pair[1].lat.is_finite()
+                    || !pair[1].lon.is_finite()
+                {
+                    continue;
+                }
+                segs.push(RtcSegmentInstance::from_geo(
+                    pair[0], elev, pair[1], elev, origin, radius_m, col, major,
+                ));
             }
-            segs.push(RtcSegmentInstance::from_geo(
-                pair[0], elev, pair[1], elev, origin, radius_m, col, major,
-            ));
+        } else {
+            let mut last: Option<GeoPoint> = None;
+            let len = contour.points.len();
+            for (idx, &pt) in contour.points.iter().enumerate() {
+                if !pt.lat.is_finite() || !pt.lon.is_finite() {
+                    last = None;
+                    continue;
+                }
+                if let Some(prev) = last {
+                    let dlat = pt.lat - prev.lat;
+                    let dlon = pt.lon - prev.lon;
+                    let is_last = idx + 1 == len;
+                    if is_last || dlat * dlat + dlon * dlon >= min_chord_sq {
+                        segs.push(RtcSegmentInstance::from_geo(
+                            prev, elev, pt, elev, origin, radius_m, col, major,
+                        ));
+                        last = Some(pt);
+                    }
+                } else {
+                    last = Some(pt);
+                }
+            }
         }
     }
     if segs.is_empty() {
@@ -411,6 +499,7 @@ pub fn paint(
                 0.92,
                 0.0,
                 0.0001,
+                0.0,
                 |c| include_global_bathy(c.elevation_m, g_lod),
                 |c| {
                     let depth_norm = (-c.elevation_m / 11_000.0_f32).clamp(0.0, 1.0);
@@ -443,6 +532,7 @@ pub fn paint(
                 0.94,
                 0.0,
                 0.00015,
+                0.0,
                 |_| true,
                 |_| (egui::Color32::from_rgba_premultiplied(210, 220, 255, 110), true),
             ) {
@@ -456,19 +546,21 @@ pub fn paint(
             let pal_key = (u32::from_le_bytes(major_col.to_array()) as u64)
                 | ((u32::from_le_bytes(minor_col.to_array()) as u64) << 32);
 
-            // Detailed SRTM / 3DEP contour tiles when zoomed below ~6° half-extent,
-            // retaining previously loaded coarser/finer buckets until replaced!
+            // Multi-tier Earth contour pyramid:
+            //   Global (> 10°) -> Regional 400 m (-1, 4.2°..10°) -> SRTM 200 m (0, 2.4°..4.2°)
+            //   -> SRTM/3DEP 100 m..0.5 m (1..=10, <= 2.4°).
+            // Previously loaded coarser/finer buckets stay visible until replaced!
             let mut local_srtm_tiles: Vec<RetainedTile> = Vec::new();
-            if half_deg <= 6.0 {
-                let render_zoom = local_terrain_scene::local_render_zoom(model.globe_view.local_zoom);
-                let target_bucket = super::srtm_focus_cache::zoom_bucket_for_zoom(render_zoom);
+            if let Some((source_zoom, target_bucket)) =
+                earth_contour_tier(half_deg, model.globe_view.local_zoom)
+            {
                 let center = proj.target_geo.to_f32();
                 let load = contour_asset::load_srtm_lod_region(
                     selected_root,
                     None,
                     center,
-                    render_zoom,
-                    render_zoom,
+                    source_zoom,
+                    source_zoom,
                     3,
                     painter.ctx().clone(),
                 );
@@ -477,22 +569,23 @@ pub fn paint(
                     .iter()
                     .chain(load.detail.iter().flat_map(|d| d.tiles.iter()))
                     .map(|t| {
+                        let mut id = t.id;
+                        if target_bucket == REGIONAL_BUCKET && id.zoom_bucket == 0 {
+                            id.zoom_bucket = REGIONAL_BUCKET;
+                        }
                         (
-                            t.id,
+                            id,
                             Arc::clone(&t.contours),
                             t.bounds.map(|b| [b.min[0], b.min[1], b.max[0], b.max[1]]),
                         )
                     });
                 local_srtm_tiles =
                     retain_and_select_tiles(ActiveBody::Earth, target_bucket, vis_f32_early, iter);
-            } else {
-                // Zoomed out past 6°: still keep any already-loaded fine tiles if
-                // global topo hasn't loaded yet, otherwise global topo takes over cleanly.
             }
 
-            // Keep global topo visible until local SRTM tiles have actually loaded
+            // Keep global topo visible until regional/local tiles have loaded
             // for the viewport (never clear global topo into a blank void!).
-            let need_global_topo = half_deg > 3.5 || local_srtm_tiles.is_empty();
+            let need_global_topo = half_deg > 4.2 || local_srtm_tiles.is_empty();
             if need_global_topo
                 && let Some(topo) = contour_asset::load_global_topo(
                     selected_root,
@@ -513,6 +606,7 @@ pub fn paint(
                     0.92,
                     0.0,
                     0.00012,
+                    0.0,
                     |c| include_global_topo(c.elevation_m, g_lod),
                     |c| {
                         let major = (c.elevation_m.round() as i32).rem_euclid(major_step) == 0;
@@ -524,24 +618,31 @@ pub fn paint(
             }
 
             for tile in &local_srtm_tiles {
+                let zb = tile.id.zoom_bucket;
                 let tag = 0x5274_0000_0000_u64
-                    ^ ((tile.id.zoom_bucket as u64) << 40)
+                    ^ (((zb as u32) as u64) << 40)
                     ^ (((tile.id.lat_bucket as u32) as u64) << 20)
                     ^ ((tile.id.lon_bucket as u32) as u64);
+                let major_step = bucket_major_step_m(zb);
+                let min_chord = bucket_min_chord_deg(zb);
+                let tile_alpha = if zb == REGIONAL_BUCKET { 0.78 } else { 0.92 };
+                let bucket_pal_key =
+                    pal_key ^ (((zb as u32) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 if let Some(batch) = cached_contour_batch(
                     tag,
                     &tile.contours,
-                    pal_key,
+                    bucket_pal_key,
                     radius_m,
-                    true,
+                    zb >= 0,
                     stroke_px * 0.75,
                     stroke_px * 1.25,
-                    0.92,
+                    tile_alpha,
                     0.0,
                     0.0002,
-                    |_| true,
+                    min_chord,
+                    |c| bucket_include_elev(zb, c.elevation_m),
                     |c| {
-                        let major = (c.elevation_m.round() as i32).rem_euclid(50) == 0;
+                        let major = is_major_contour(c.elevation_m, major_step);
                         (if major { major_col } else { minor_col }, major)
                     },
                 ) {
@@ -617,6 +718,7 @@ pub fn paint(
                 0.92,
                 0.0,
                 0.0002,
+                0.0,
                 |_| true,
                 |c| {
                     let major = (c.elevation_m.round() as i32).rem_euclid(1_000) == 0;
@@ -1496,5 +1598,46 @@ mod tests {
             zoomed_out.iter().any(|t| t.id == coarse_id || t.id == fine_id),
             "loaded tiles must remain visible while zooming out until coarser tiles load"
         );
+    }
+
+    #[test]
+    fn earth_contour_tiers_bridge_global_regional_400m_and_srtm_200m() {
+        // Full planet / continental (> 10°): Global overview only
+        assert_eq!(earth_contour_tier(15.0, 1.0), None);
+        assert_eq!(earth_contour_tier(10.1, 1.0), None);
+
+        // Regional intermediate LOD (4.2°..=10.0°, e.g. SPAN 1186 km -> half_deg ~5.3°):
+        // uses bucket 0 tiles on disk remapped to REGIONAL_BUCKET (-1) at 400 m intervals.
+        assert_eq!(earth_contour_tier(8.0, 1.0), Some((0.5, REGIONAL_BUCKET)));
+        assert_eq!(earth_contour_tier(5.3, 1.0), Some((0.5, REGIONAL_BUCKET)));
+
+        // SRTM 200 m tier (2.4°..=4.2°): bucket 0
+        assert_eq!(earth_contour_tier(3.5, 1.0), Some((0.5, 0)));
+
+        // Finer SRTM/3DEP tiers (<= 2.4°): bucket >= 1
+        let (rz, bucket) = earth_contour_tier(1.8, 1.5).expect("fine tier");
+        assert!(rz >= 1.0);
+        assert!(bucket >= 1);
+
+        // Regional bucket filters to 400 m steps and coarsens chord geometry
+        assert!(!bucket_include_elev(REGIONAL_BUCKET, 200.0));
+        assert!(bucket_include_elev(REGIONAL_BUCKET, 400.0));
+        assert!(!bucket_include_elev(REGIONAL_BUCKET, 600.0));
+        assert!(bucket_include_elev(REGIONAL_BUCKET, 800.0));
+        assert!(bucket_include_elev(0, 200.0));
+
+        // Major contour steps scale per bucket instead of coloring every 100 m/200 m line major
+        assert_eq!(bucket_major_step_m(REGIONAL_BUCKET), 2_000.0);
+        assert_eq!(bucket_major_step_m(0), 1_000.0);
+        assert_eq!(bucket_major_step_m(1), 500.0);
+        assert!(!is_major_contour(400.0, bucket_major_step_m(REGIONAL_BUCKET)));
+        assert!(is_major_contour(2_000.0, bucket_major_step_m(REGIONAL_BUCKET)));
+        assert!(!is_major_contour(200.0, bucket_major_step_m(0)));
+        assert!(is_major_contour(1_000.0, bucket_major_step_m(0)));
+
+        // Chord simplification applies to regional and 200 m tiers, disabled for fine tiers
+        assert!(bucket_min_chord_deg(REGIONAL_BUCKET) > bucket_min_chord_deg(0));
+        assert!(bucket_min_chord_deg(0) > 0.0);
+        assert_eq!(bucket_min_chord_deg(1), 0.0);
     }
 }

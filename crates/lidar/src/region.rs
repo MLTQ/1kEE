@@ -11,6 +11,65 @@ pub struct Region {
     pub radius_m: f64,
 }
 
+/// Geographic query area: either a legacy radial circle or an unbounded
+/// rectangular viewport `[west, south, east, north]` in WGS84 degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Area {
+    Circle(Region),
+    Bounds([f64; 4]),
+}
+
+impl From<Region> for Area {
+    fn from(r: Region) -> Self {
+        Self::Circle(r)
+    }
+}
+
+impl Area {
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Circle(r) => r.valid(),
+            Self::Bounds([w, s, e, n]) => {
+                [w, s, e, n].iter().all(|v| v.is_finite())
+                    && w < e
+                    && s < n
+                    && (-180.0..=180.0).contains(&w)
+                    && (-180.0..=180.0).contains(&e)
+                    && (-89.0..=89.0).contains(&s)
+                    && (-89.0..=89.0).contains(&n)
+            }
+        }
+    }
+
+    pub fn center(self) -> (f64, f64) {
+        match self {
+            Self::Circle(r) => (r.lon, r.lat),
+            Self::Bounds([w, s, e, n]) => ((w + e) * 0.5, (s + n) * 0.5),
+        }
+    }
+
+    pub fn bounds(self) -> [f64; 4] {
+        match self {
+            Self::Circle(r) => r.bounds(),
+            Self::Bounds(b) => b,
+        }
+    }
+
+    pub fn contains(self, lon: f64, lat: f64) -> bool {
+        match self {
+            Self::Circle(r) => r.contains(lon, lat),
+            Self::Bounds([w, s, e, n]) => {
+                if !lon.is_finite() || !lat.is_finite() {
+                    return false;
+                }
+                let center_lon = (w + e) * 0.5;
+                let adj_lon = center_lon + ((lon - center_lon + 180.0).rem_euclid(360.0) - 180.0);
+                adj_lon >= w && adj_lon <= e && lat >= s && lat <= n
+            }
+        }
+    }
+}
+
 impl Region {
     pub fn valid(self) -> bool {
         self.lon.is_finite()
@@ -268,5 +327,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn area_bounds_covers_full_rectangle_without_circular_radius_clip() {
+        // 4° x 2° viewport (~350 km x 220 km) — well beyond MAX_RADIUS_M
+        let bounds = [-124.0, 46.0, -120.0, 48.0];
+        let area = Area::Bounds(bounds);
+        assert!(area.valid());
+        assert_eq!(area.bounds(), bounds);
+        assert_eq!(area.center(), (-122.0, 47.0));
+
+        // Corners lie far outside any inscribed circle, yet MUST be included.
+        assert!(area.contains(-124.0, 46.0));
+        assert!(area.contains(-120.0, 48.0));
+        assert!(area.contains(-123.95, 47.95));
+        assert!(area.contains(-120.05, 46.05));
+        assert!(!area.contains(-124.01, 47.0));
+        assert!(!area.contains(-122.0, 48.01));
+        assert!(!area.contains(f64::NAN, 47.0));
+
+        // Invalid inverted or polar bounds are rejected.
+        assert!(!Area::Bounds([-120.0, 46.0, -124.0, 48.0]).valid());
+        assert!(!Area::Bounds([-124.0, 48.0, -120.0, 46.0]).valid());
+        assert!(!Area::Bounds([-124.0, -90.0, -120.0, 48.0]).valid());
     }
 }

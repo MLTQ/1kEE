@@ -43,13 +43,14 @@ pub fn vertical_reference(header: &Header) -> Option<String> {
 
 pub fn load(
     catalog: &Path,
-    region: Region,
+    region: impl Into<Area>,
     chosen: Option<Source>,
     active: Option<&Path>,
     max_points: usize,
     mut project: impl FnMut(&str, &mut [[f64; 2]]) -> Result<()>,
     mut emit: impl FnMut(MergeEvent) -> Result<()>,
 ) -> Result<Report> {
+    let region = region.into();
     let (mut candidates, limited) = super::candidates(catalog, region)?;
     if let Some(source) = &chosen
         && !candidates.iter().any(|s| s.id == source.id)

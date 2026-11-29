@@ -1,20 +1,37 @@
 //! Published bulk LAS/LAZ access and actual-footprint ranking for Target.
 use super::*;
 
-pub(super) fn sample_points(region: Region) -> Vec<[f64; 2]> {
-    let mut pts = Vec::with_capacity(49);
-    for x in -4i32..=4 {
-        for y in -4i32..=4 {
-            if x * x + y * y > 16 {
-                continue;
+pub(super) fn sample_points(area: crate::region::Area) -> Vec<[f64; 2]> {
+    match area {
+        crate::region::Area::Circle(region) => {
+            let mut pts = Vec::with_capacity(49);
+            for x in -4i32..=4 {
+                for y in -4i32..=4 {
+                    if x * x + y * y > 16 {
+                        continue;
+                    }
+                    pts.push(region.location(
+                        x as f64 * region.radius_m / 4.,
+                        y as f64 * region.radius_m / 4.,
+                    ));
+                }
             }
-            pts.push(region.location(
-                x as f64 * region.radius_m / 4.,
-                y as f64 * region.radius_m / 4.,
-            ));
+            pts
+        }
+        crate::region::Area::Bounds([w, s, e, n]) => {
+            let mut pts = Vec::with_capacity(49);
+            for yi in 0..7 {
+                let ty = (yi as f64 + 0.5) / 7.0;
+                let lat = s + (n - s) * ty;
+                for xi in 0..7 {
+                    let tx = (xi as f64 + 0.5) / 7.0;
+                    let lon = w + (e - w) * tx;
+                    pts.push([lon, lat]);
+                }
+            }
+            pts
         }
     }
-    pts
 }
 
 struct ParsedRing {
@@ -142,7 +159,7 @@ pub(super) fn footprint_mask_with_samples(
 
 #[cfg(test)]
 pub(super) fn footprint_mask(geometry: &str, region: Region) -> (bool, u64) {
-    let samples = sample_points(region);
+    let samples = sample_points(region.into());
     footprint_mask_with_samples(geometry, region.lon, region.lat, &samples)
 }
 #[cfg(test)]
@@ -239,7 +256,7 @@ pub(super) fn stream(
 ) -> Result<Summary> {
     stream_resume(
         catalog,
-        region,
+        region.into(),
         source,
         active,
         max_points,
@@ -253,7 +270,7 @@ pub(super) fn stream(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_resume(
     catalog: &Path,
-    region: Region,
+    region: crate::region::Area,
     source: &Source,
     active: Option<&Path>,
     max_points: usize,
@@ -541,7 +558,8 @@ mod tests {
                     lon: 0.,
                     lat: 0.,
                     radius_m: 1000.,
-                },
+                }
+                .into(),
                 &source,
                 None,
                 quota,

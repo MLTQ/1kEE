@@ -1,6 +1,6 @@
 //! Original EPT returns for radial inspection; no gridding or height synthesis.
 use super::*;
-use crate::region::Region;
+use crate::region::{Area, Region};
 #[path = "point_budget.rs"]
 pub(crate) mod budget;
 #[path = "point_merge.rs"]
@@ -61,14 +61,15 @@ pub struct Summary {
 }
 
 /// These are candidate survey footprints. Actual returns determine coverage.
-pub fn sources(catalog: &Path, region: Region) -> Result<Vec<Source>> {
-    candidates(catalog, region).map(|(sources, _)| sources)
+pub fn sources(catalog: &Path, region: impl Into<Area>) -> Result<Vec<Source>> {
+    candidates(catalog, region.into()).map(|(sources, _)| sources)
 }
-fn candidates(catalog: &Path, region: Region) -> Result<(Vec<Source>, bool)> {
+fn candidates(catalog: &Path, region: Area) -> Result<(Vec<Source>, bool)> {
     if !region.valid() {
-        return Err("Invalid Target region".into());
+        return Err("Invalid LiDAR query region".into());
     }
     let [w, s, e, n] = region.bounds();
+    let (center_lon, center_lat) = region.center();
     let db = Connection::open_with_flags(catalog, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
     let mut query = db
         .prepare(
@@ -82,7 +83,7 @@ fn candidates(catalog: &Path, region: Region) -> Result<(Vec<Source>, bool)> {
         .map_err(err)?;
     let samples = point_sources::sample_points(region);
     let mut candidates = query
-        .query_map(params![e, w, n, s, region.lon, region.lat], |r| {
+        .query_map(params![e, w, n, s, center_lon, center_lat], |r| {
             Ok((
                 Source {
                     id: r.get(0)?,
@@ -98,7 +99,7 @@ fn candidates(catalog: &Path, region: Region) -> Result<(Vec<Source>, bool)> {
         .into_iter()
         .map(|(source, geometry)| {
             let (center, mask) =
-                point_sources::footprint_mask_with_samples(&geometry, region.lon, region.lat, &samples);
+                point_sources::footprint_mask_with_samples(&geometry, center_lon, center_lat, &samples);
             (u32::from(center) * 10_000 + mask.count_ones(), source, mask)
         })
         .collect::<Vec<_>>();
@@ -168,7 +169,7 @@ pub fn stream_with_transform(
 ) -> Result<Summary> {
     stream_resume(
         catalog,
-        region,
+        region.into(),
         source,
         active,
         max_points,
@@ -181,7 +182,7 @@ pub fn stream_with_transform(
 #[allow(clippy::too_many_arguments)]
 fn stream_resume(
     catalog: &Path,
-    region: Region,
+    region: Area,
     source: &Source,
     active: Option<&Path>,
     max_points: usize,
@@ -260,7 +261,7 @@ fn stream_resume(
 #[cfg(test)]
 fn walk(
     meta: &Metadata,
-    region: Region,
+    region: impl Into<Area>,
     active: Option<&Path>,
     max_points: usize,
     get: &mut impl FnMut(&str) -> Result<Vec<u8>>,
@@ -268,7 +269,7 @@ fn walk(
 ) -> Result<Summary> {
     walk_resume(
         meta,
-        region,
+        region.into(),
         active,
         max_points,
         &mut StreamCursor::default(),
@@ -280,7 +281,7 @@ fn walk(
 #[allow(clippy::too_many_arguments)]
 fn walk_resume(
     meta: &Metadata,
-    region: Region,
+    region: Area,
     active: Option<&Path>,
     max_points: usize,
     cursor: &mut StreamCursor,
@@ -411,7 +412,7 @@ fn walk_resume(
                 // latitude only for a descriptive density readout, never XYZ.
                 let spacing = (xmax - xmin) / scale / f64::from(meta.span)
                     * if mercator {
-                        region.lat.to_radians().cos().abs()
+                        region.center().1.to_radians().cos().abs()
                     } else {
                         111_320.
                     };
@@ -710,7 +711,7 @@ mod tests {
         for quota in [1, 20] {
             walk_resume(
                 &meta,
-                region,
+                region.into(),
                 None,
                 quota,
                 &mut cursor,
@@ -736,7 +737,7 @@ mod tests {
         };
         let partial = walk_resume(
             &meta,
-            region,
+            region.into(),
             None,
             20,
             &mut StreamCursor::default(),

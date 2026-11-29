@@ -11,7 +11,7 @@ use crate::model::{ActiveBody, AppModel};
 use crate::target_mode::{heatmap::HeightRange, project};
 use lidar_pipeline::{
     ept::point_cloud::{self, Event},
-    region::Region,
+    region::Area,
 };
 use std::path::PathBuf;
 use std::sync::{
@@ -22,9 +22,6 @@ use std::sync::{
 
 /// Default point size requested by operator: crisp 1-pixel points.
 pub const DEFAULT_POINT_SIZE_PX: f32 = 1.0;
-
-/// Maximum viewport half-height (metres) at which automatic point-cloud streaming activates.
-const MAX_STREAM_HALF_H_M: f64 = 15_000.0;
 
 #[derive(Clone, Debug)]
 pub struct PointCloudLayerState {
@@ -60,7 +57,7 @@ impl PointCloudLayerState {
                     if rt.point_count > 0 {
                         format!("{:.1}M pts", rt.point_count as f64 / 1e6)
                     } else {
-                        "Zoom < 15 km".into()
+                        "Streaming".into()
                     }
                 } else {
                     rt.status.clone()
@@ -81,7 +78,7 @@ enum WorkerMsg {
 }
 
 struct StreamRuntime {
-    loaded_region: Option<Region>,
+    loaded_bounds: Option<[f64; 4]>,
     loaded_budget: usize,
     loaded_root: Option<PathBuf>,
     batches: Vec<RtcPointBatch>,
@@ -97,7 +94,7 @@ struct StreamRuntime {
 impl Default for StreamRuntime {
     fn default() -> Self {
         Self {
-            loaded_region: None,
+            loaded_bounds: None,
             loaded_budget: 0,
             loaded_root: None,
             batches: Vec::new(),
@@ -124,7 +121,7 @@ fn next_batch_id() -> u64 {
 
 pub fn clear() {
     if let Ok(mut rt) = runtime().lock() {
-        rt.loaded_region = None;
+        rt.loaded_bounds = None;
         rt.batches.clear();
         rt.point_count = 0;
         rt.elev_range = HeightRange::EMPTY;
@@ -213,12 +210,32 @@ pub(crate) fn controls(ui: &mut egui::Ui, model: &mut AppModel) {
     });
 }
 
-fn region_covers_view(loaded: Region, target_lat: f64, target_lon: f64, want_radius_m: f64) -> bool {
-    let [dx, dy] = loaded.offset(target_lon, target_lat);
-    let dist_m = dx.hypot(dy);
-    // Keep current point cloud while camera stays comfortably inside it and resolution hasn't zoomed >2.5x closer.
-    dist_m + want_radius_m * 0.45 <= loaded.radius_m
-        && loaded.radius_m <= want_radius_m * 2.5
+fn pad_viewport_bounds(vis: [f64; 4]) -> [f64; 4] {
+    let span_lon = (vis[2] - vis[0]).max(1e-5);
+    let span_lat = (vis[3] - vis[1]).max(1e-5);
+    let pad_lon = span_lon * 0.12;
+    let pad_lat = span_lat * 0.12;
+    [
+        (vis[0] - pad_lon).clamp(-180.0, 180.0),
+        (vis[1] - pad_lat).clamp(-88.5, 88.5),
+        (vis[2] + pad_lon).clamp(-180.0, 180.0),
+        (vis[3] + pad_lat).clamp(-88.5, 88.5),
+    ]
+}
+
+fn bounds_cover_view(loaded: [f64; 4], vis: [f64; 4]) -> bool {
+    let l_span_lon = (loaded[2] - loaded[0]).max(1e-6);
+    let l_span_lat = (loaded[3] - loaded[1]).max(1e-6);
+    let v_span_lon = (vis[2] - vis[0]).max(1e-6);
+    let v_span_lat = (vis[3] - vis[1]).max(1e-6);
+    // Keep loaded points while the viewport stays inside the loaded box and
+    // hasn't zoomed >2.5x closer (at which point denser EPT levels refine).
+    vis[0] >= loaded[0]
+        && vis[2] <= loaded[2]
+        && vis[1] >= loaded[1]
+        && vis[3] <= loaded[3]
+        && l_span_lon <= v_span_lon * 2.5
+        && l_span_lat <= v_span_lat * 2.5
 }
 
 fn point_to_rtc(p: &point_cloud::Point, origin_ecef: glam::DVec3, radius_m: f64) -> RtcPointVertex {
@@ -300,30 +317,26 @@ pub(super) fn draw_unified(
         }
     }
 
-    // 2. Decide whether to stream a new viewport region
+    // 2. Stream full rectangular viewport bounds (no artificial circular radius).
     let root = model.selected_root.clone();
-    if proj.half_h_m <= MAX_STREAM_HALF_H_M {
-        let want_radius = (proj.half_h_m.hypot(proj.half_w_m) * 1.15).clamp(120.0, 20_000.0);
+    if let Some(vis) = proj.visible_bounds() {
         let budget_pts = model.point_cloud.budget_millions.clamp(1, 16) * 1_000_000;
         let needs_load = rt.loaded_root != root
             || rt.loaded_budget != budget_pts
-            || rt.loaded_region.is_none_or(|r| {
-                !region_covers_view(r, proj.target_geo.lat, proj.target_geo.lon, want_radius)
-            });
+            || rt
+                .loaded_bounds
+                .is_none_or(|b| !bounds_cover_view(b, vis));
 
         if needs_load {
-            let region = Region {
-                lon: proj.target_geo.lon,
-                lat: proj.target_geo.lat,
-                radius_m: want_radius,
-            };
+            let padded = pad_viewport_bounds(vis);
+            let area = Area::Bounds(padded);
             let catalog = crate::lidar_catalog::db_path(
                 crate::settings_store::configured_data_root()
                     .as_ref()
                     .and_then(|p| p.to_str()),
                 root.as_deref(),
             );
-            rt.loaded_region = Some(region);
+            rt.loaded_bounds = Some(padded);
             rt.loaded_budget = budget_pts;
             rt.loaded_root = root;
             rt.replacing = true;
@@ -336,14 +349,15 @@ pub(super) fn draw_unified(
                 let ctx = painter.ctx().clone();
                 let (tx, rx) = mpsc::sync_channel(4);
                 let radius_m = ActiveBody::Earth.radius_m();
-                let origin_ecef = geo_to_ecef(region.lat, region.lon, 0.0, radius_m);
+                let (center_lon, center_lat) = area.center();
+                let origin_ecef = geo_to_ecef(center_lat, center_lon, 0.0, radius_m);
 
                 if std::thread::Builder::new()
                     .name("lidar-point-cloud-layer".into())
                     .spawn(move || {
                         let result = point_cloud::merge::load(
                             &catalog,
-                            region,
+                            area,
                             None, // None = coverage-first multi-survey merge (highest density prioritized)
                             Some(&marker),
                             budget_pts,
@@ -402,8 +416,6 @@ pub(super) fn draw_unified(
                 }
             }
         }
-    } else if rt.batches.is_empty() && rt.rx.is_none() {
-        rt.status = "Zoom in below ~30 km to stream fused LiDAR points".into();
     }
 
     if rt.rx.is_some() {
@@ -445,5 +457,23 @@ mod tests {
         assert_eq!(state.color_mode, 2);
         assert_eq!(state.class_mask, !0u32);
         assert_eq!(state.status_summary(), "Off");
+    }
+
+    #[test]
+    fn viewport_bounds_stream_full_rectangle_with_no_radius_cap() {
+        // Wide ~220 km x 110 km rectangular viewport
+        let vis = [-123.0, 46.5, -121.0, 47.5];
+        let padded = pad_viewport_bounds(vis);
+        assert!(padded[0] < vis[0]);
+        assert!(padded[1] < vis[1]);
+        assert!(padded[2] > vis[2]);
+        assert!(padded[3] > vis[3]);
+        assert!(bounds_cover_view(padded, vis));
+
+        // Panning past the padded edge triggers reload.
+        assert!(!bounds_cover_view(padded, [-122.0, 46.5, -120.0, 47.5]));
+
+        // Zooming in >2.5x triggers higher-density EPT refinement.
+        assert!(!bounds_cover_view(padded, [-122.2, 46.9, -121.8, 47.1]));
     }
 }
