@@ -359,6 +359,7 @@ impl AppModel {
                         current_id.as_deref(),
                         elapsed,
                         10.0,
+                        now,
                         director.adaptive_framing,
                     )
                 })
@@ -372,6 +373,7 @@ impl AppModel {
                 self.convergence.select_next_stop(
                     current_id.as_deref(),
                     current_loc,
+                    now,
                     director.adaptive_framing,
                 )
             } else {
@@ -383,6 +385,7 @@ impl AppModel {
             self.event_follow.tick(&mut self.globe_view, now)
         };
         if let Some(id) = selected {
+            self.convergence.record_visit_at(&id, now);
             self.focused_city_id = None;
             self.selected_event_id = Some(id);
             self.selected_camera_id = self.nearby_cameras(250.0).first().map(|c| c.id.clone());

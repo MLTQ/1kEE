@@ -45,6 +45,10 @@ impl EventTour {
         Some(event)
     }
 
+    pub fn clear_pending(&mut self) {
+        self.pending_start = false;
+    }
+
     pub fn next(&mut self, current: Option<&str>) -> Option<EventRecord> {
         // With a large feed, leave six other stops before revisiting a story.
         // Smaller feeds shorten the cooldown so touring can still continue.

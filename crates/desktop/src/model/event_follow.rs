@@ -243,15 +243,19 @@ impl EventFollow {
             if self.at_station(now) {
                 return None;
             }
-            if let Some(pending) = self.tour.take_pending() {
-                return Some((pending, StopDirective::default()));
-            }
             if self.dwell_finished(now) {
-                director_next.or_else(|| {
-                    self.tour
-                        .next(self.target.as_ref().map(|e| e.id.as_str()))
-                        .map(|e| (e, StopDirective::default()))
-                })
+                if let Some(dir) = director_next {
+                    self.tour.clear_pending();
+                    return Some(dir);
+                }
+                if let Some(pending) = self.tour.take_pending() {
+                    return Some((pending, StopDirective::default()));
+                }
+                self.tour
+                    .next(self.target.as_ref().map(|e| e.id.as_str()))
+                    .map(|e| (e, StopDirective::default()))
+            } else if let Some(pending) = self.tour.take_pending() {
+                Some((pending, StopDirective::default()))
             } else {
                 None
             }

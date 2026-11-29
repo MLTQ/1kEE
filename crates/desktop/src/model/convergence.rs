@@ -25,6 +25,12 @@ const CLUSTER_WINDOW_SECS: i64 = 6 * 3600;
 const FIRE_CELL_DEG: f32 = 0.5;
 /// Minimum interval (wall seconds) between automatic convergence recomputations.
 const RECOMPUTE_INTERVAL_SECS: f64 = 2.0;
+/// Minimum time (seconds) before revisiting the same event/cluster when fresher stops exist.
+const EVENT_COOLDOWN_SECS: f64 = 15.0 * 60.0;
+/// Minimum time (seconds) before revisiting another event within `LOCATION_COOLDOWN_KM`.
+const LOCATION_COOLDOWN_SECS: f64 = 5.0 * 60.0;
+const LOCATION_COOLDOWN_KM: f32 = 65.0;
+const MAX_STOP_COOLDOWN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SignalDomain {
@@ -304,6 +310,9 @@ pub struct ConvergenceState {
     fire_grid: FireGrid,
     last_computed: f64,
     recent_anchors: VecDeque<String>,
+    recent_locations: VecDeque<(GeoPoint, f64)>,
+    visit_counts: HashMap<String, u32>,
+    last_visited_at: HashMap<String, f64>,
     interrupted_anchors: HashSet<String>,
 }
 
@@ -323,19 +332,69 @@ impl ConvergenceState {
 
     pub fn reset_tour_history(&mut self) {
         self.recent_anchors.clear();
+        self.recent_locations.clear();
+        self.visit_counts.clear();
+        self.last_visited_at.clear();
         self.interrupted_anchors.clear();
     }
 
-    pub fn record_visit(&mut self, event_id: &str) {
-        let anchor = self
-            .cluster_for_event(event_id)
-            .map(|c| c.anchor_event_id.clone())
-            .unwrap_or_else(|| event_id.to_owned());
+    pub fn record_visit_at(&mut self, event_id: &str, now_anim: f64) {
+        let (anchor, members, center) = match self.cluster_for_event(event_id) {
+            Some(c) => (
+                c.anchor_event_id.clone(),
+                c.member_event_ids.clone(),
+                Some(c.center),
+            ),
+            None => (event_id.to_owned(), vec![event_id.to_owned()], None),
+        };
+        if self.last_visited_at.get(&anchor).copied() == Some(now_anim) {
+            return;
+        }
+        for id in members {
+            *self.visit_counts.entry(id.clone()).or_insert(0) += 1;
+            self.last_visited_at.insert(id, now_anim);
+        }
+        if !self.last_visited_at.contains_key(&anchor) {
+            *self.visit_counts.entry(anchor.clone()).or_insert(0) += 1;
+            self.last_visited_at.insert(anchor.clone(), now_anim);
+        }
         self.recent_anchors.retain(|id| id != &anchor);
         self.recent_anchors.push_back(anchor);
-        while self.recent_anchors.len() > 12 {
+        while self.recent_anchors.len() > 24 {
             self.recent_anchors.pop_front();
         }
+        if let Some(loc) = center {
+            self.recent_locations.push_back((loc, now_anim));
+            while self.recent_locations.len() > 24 {
+                self.recent_locations.pop_front();
+            }
+        }
+    }
+
+    fn cluster_visit_stats(&self, cluster: &ConvergenceCluster) -> (u32, Option<f64>) {
+        let mut max_visits = self
+            .visit_counts
+            .get(&cluster.anchor_event_id)
+            .copied()
+            .unwrap_or(0);
+        let mut latest_at = self.last_visited_at.get(&cluster.anchor_event_id).copied();
+        for member_id in &cluster.member_event_ids {
+            if let Some(&v) = self.visit_counts.get(member_id) {
+                max_visits = max_visits.max(v);
+            }
+            if let Some(&t) = self.last_visited_at.get(member_id) {
+                latest_at = Some(latest_at.map_or(t, |prev| prev.max(t)));
+            }
+        }
+        (max_visits, latest_at)
+    }
+
+    fn location_in_cooldown(&self, loc: GeoPoint, now_anim: f64) -> bool {
+        self.recent_locations.iter().any(|&(visited_loc, t)| {
+            now_anim >= t
+                && (now_anim - t) < LOCATION_COOLDOWN_SECS
+                && haversine_km(loc, visited_loc) < LOCATION_COOLDOWN_KM
+        })
     }
 
     /// Recompute convergence clusters if due (or forced).
@@ -616,11 +675,13 @@ impl ConvergenceState {
         self.event_to_cluster = map;
     }
 
-    /// Choose the next Follow Events stop using convergence priority + regional theater continuity.
+    /// Choose the next Follow Events stop using convergence priority, time/stop/location
+    /// cooldowns, visit-count fairness decay, and regional theater continuity.
     pub fn select_next_stop(
         &mut self,
         current_id: Option<&str>,
         current_loc: Option<GeoPoint>,
+        now_anim: f64,
         adaptive_framing: bool,
     ) -> Option<(EventRecord, StopDirective)> {
         if self.clusters.is_empty() {
@@ -631,21 +692,33 @@ impl ConvergenceState {
             .map(|c| c.anchor_event_id.as_str())
             .or(current_id);
 
-        let cooldown = 6usize.min(self.clusters.len().saturating_sub(1) / 2);
+        let stop_cooldown = MAX_STOP_COOLDOWN.min(self.clusters.len().saturating_sub(1));
         let mut best_idx = None;
         let mut best_score = f32::NEG_INFINITY;
 
+        // Pass 1: Strict time + stop-count + geographic cooldown, weighted by
+        // visit-count fairness so fresh/unvisited events are toured before repeats.
         for (idx, cluster) in self.clusters.iter().enumerate() {
             if Some(cluster.anchor_event_id.as_str()) == current_anchor {
+                continue;
+            }
+            let (visits, last_visit) = self.cluster_visit_stats(cluster);
+            if let Some(t) = last_visit
+                && now_anim >= t
+                && (now_anim - t) < EVENT_COOLDOWN_SECS
+            {
                 continue;
             }
             if self
                 .recent_anchors
                 .iter()
                 .rev()
-                .take(cooldown)
+                .take(stop_cooldown)
                 .any(|id| id == &cluster.anchor_event_id)
             {
+                continue;
+            }
+            if self.location_in_cooldown(cluster.center, now_anim) {
                 continue;
             }
             // Regional theater continuity: gently prefer nearby stories before trans-oceanic jumps.
@@ -653,28 +726,53 @@ impl ConvergenceState {
                 Some(loc) => {
                     let km = haversine_km(loc, cluster.center);
                     if km <= 1_200.0 {
-                        1.28
+                        1.25
                     } else if km <= 2_500.0 {
-                        1.12
+                        1.10
                     } else {
                         1.0
                     }
                 }
                 None => 1.0,
             };
-            let score = cluster.priority_score * proximity_mult;
+            // Strongly favor unvisited stories and progressively decay revisited ones
+            // so dominant clusters cannot starve the rest of the global feed.
+            let fairness = if visits == 0 {
+                1.6
+            } else {
+                1.0 / (1.0 + 0.9 * visits as f32)
+            };
+            let score = cluster.priority_score * fairness * proximity_mult;
             if score > best_score {
                 best_score = score;
                 best_idx = Some(idx);
             }
         }
 
-        let idx = best_idx?;
+        // Pass 2: If every cluster is currently inside cooldown (e.g. a small feed),
+        // fall back to strict least-recently-visited round-robin across non-current stops.
+        let idx = best_idx.or_else(|| {
+            self.clusters
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| Some(c.anchor_event_id.as_str()) != current_anchor)
+                .min_by(|(_, a), (_, b)| {
+                    let (_, ta) = self.cluster_visit_stats(a);
+                    let (_, tb) = self.cluster_visit_stats(b);
+                    let key_a = ta.unwrap_or(f64::NEG_INFINITY);
+                    let key_b = tb.unwrap_or(f64::NEG_INFINITY);
+                    key_a
+                        .total_cmp(&key_b)
+                        .then_with(|| b.priority_score.total_cmp(&a.priority_score))
+                })
+                .map(|(i, _)| i)
+        })?;
+
         let cluster = &self.clusters[idx];
         let event = cluster.anchor_event.clone();
         let directive = cluster.directive(adaptive_framing);
         let anchor = cluster.anchor_event_id.clone();
-        self.record_visit(&anchor);
+        self.record_visit_at(&anchor, now_anim);
         Some((event, directive))
     }
 
@@ -685,6 +783,7 @@ impl ConvergenceState {
         current_id: Option<&str>,
         dwell_elapsed: f64,
         min_dwell_before_interrupt: f64,
+        now_anim: f64,
         adaptive_framing: bool,
     ) -> Option<(EventRecord, StopDirective)> {
         if dwell_elapsed < min_dwell_before_interrupt {
@@ -699,7 +798,12 @@ impl ConvergenceState {
             .or(current_id);
 
         let candidate = self.clusters.iter().find(|c| {
+            let (visits, last_visit) = self.cluster_visit_stats(c);
+            let in_cooldown = last_visit
+                .is_some_and(|t| now_anim >= t && (now_anim - t) < EVENT_COOLDOWN_SECS);
             Some(c.anchor_event_id.as_str()) != current_anchor
+                && visits == 0
+                && !in_cooldown
                 && !self.interrupted_anchors.contains(&c.anchor_event_id)
                 && c.age_hours <= 0.25 // Breaking: < 15 minutes old
                 && c.priority_score >= 10.0
@@ -710,7 +814,7 @@ impl ConvergenceState {
         let directive = candidate.directive(adaptive_framing);
         let anchor = candidate.anchor_event_id.clone();
         self.interrupted_anchors.insert(anchor.clone());
-        self.record_visit(&anchor);
+        self.record_visit_at(&anchor, now_anim);
         Some((event, directive))
     }
 }
@@ -916,10 +1020,69 @@ mod tests {
                     lat: 34.0,
                     lon: -118.2,
                 }),
+                10.0,
                 true,
             )
             .unwrap();
         assert_eq!(next.id, "factal-b");
+    }
+
+    #[test]
+    fn cooldown_and_fairness_tour_all_events_without_bouncing_between_top_few() {
+        let now = 1_750_000_000_i64;
+        let iso = chrono::DateTime::from_timestamp(now - 600, 0)
+            .unwrap()
+            .to_rfc3339();
+        // 3 high-severity dominant events + 7 lower-severity events spread globally.
+        let mut events = Vec::new();
+        for i in 0..10 {
+            let sev = if i < 3 { 5 } else { 2 };
+            events.push(factal(
+                &format!("factal-ev-{i}"),
+                -40.0 + (i as f32) * 9.0,
+                -140.0 + (i as f32) * 30.0,
+                sev,
+                &iso,
+            ));
+        }
+        let mut state = ConvergenceState::default();
+        state.refresh(
+            1.0,
+            now,
+            true,
+            &events,
+            &[],
+            &[],
+            0,
+            &LiveStations::default(),
+            &[],
+            &[],
+        );
+
+        let mut seen = HashSet::new();
+        let mut current: Option<String> = None;
+        let mut current_loc: Option<GeoPoint> = None;
+        for step in 0..10 {
+            let t = (step as f64) * 35.0;
+            let (ev, _) = state
+                .select_next_stop(current.as_deref(), current_loc, t, true)
+                .unwrap();
+            assert!(
+                seen.insert(ev.id.clone()),
+                "revisited {} on step {step} before touring all 10 events",
+                ev.id
+            );
+            current = Some(ev.id);
+            current_loc = Some(ev.location);
+        }
+        assert_eq!(seen.len(), 10);
+
+        // On step 10 (all 10 still within 15-minute cooldown), fallback picks the oldest
+        // visited stop in strict LRU order instead of bouncing to the previous stop.
+        let (lru, _) = state
+            .select_next_stop(current.as_deref(), current_loc, 360.0, true)
+            .unwrap();
+        assert_ne!(Some(lru.id.as_str()), current.as_deref());
     }
 
     #[test]
