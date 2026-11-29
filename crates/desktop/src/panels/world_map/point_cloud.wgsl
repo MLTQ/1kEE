@@ -80,11 +80,16 @@ fn vs_main(in: VsIn) -> VsOut {
     let radius_px = max(0.5, u.params.x * 0.5);
     let viewport_px = vec2<f32>(u.cam.cam_right.w, u.cam.cam_up.w);
 
-    // Slight positive depth nudge in Reversed-Z so points resting on terrain are never Z-fought out.
-    let z_nudge = select(0.00008 * clip.w, 0.00008, u.cam.proj.w > 0.5);
+    // Slight positive depth nudge in Reversed-Z so points resting on terrain are never Z-fought out,
+    // clamped below NDC z = 1.0 so close points are never clipped by the near plane.
+    let z_nudged = select(
+        min(clip.z + 0.00008 * clip.w, clip.w * 0.99999),
+        min(clip.z + 0.00008, 0.99999),
+        u.cam.proj.w > 0.5,
+    );
     out.clip = vec4<f32>(
         clip.xy + corner * (radius_px * 2.0 / viewport_px) * clip.w,
-        clip.z + z_nudge,
+        z_nudged,
         clip.w,
     );
     out.corner = corner;

@@ -49,7 +49,7 @@ struct PointCloudUniforms {
 const _: () = assert!(std::mem::size_of::<PointCloudUniforms>() == 288);
 
 const UNIFORM_STRIDE: u64 = 512;
-const MAX_BATCHES_PER_FRAME: usize = 256;
+const MAX_BATCHES_PER_FRAME: usize = 1024;
 
 struct GpuPointBatch {
     buffers: Vec<(wgpu::Buffer, u32)>,
@@ -249,9 +249,10 @@ impl PointCloudResources {
             );
         }
 
-        // Retain active batches and prune evicted ones.
-        if self.batches.len() > MAX_BATCHES_PER_FRAME * 2 {
-            let cutoff = self.tick.saturating_sub(180);
+        // Promptly release GPU buffers for batches that have not been drawn recently
+        // (e.g. after panning to a new area replaces stale batches).
+        if self.batches.len() > 64 {
+            let cutoff = self.tick.saturating_sub(120);
             self.batches.retain(|_, v| v.last_used >= cutoff);
         }
 
