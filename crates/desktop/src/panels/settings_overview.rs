@@ -26,6 +26,7 @@ pub(super) fn render(ui: &mut egui::Ui, model: &mut AppModel) {
             for (name, value) in [
                 ("Factal stream", model.factal_stream_status.as_str()),
                 ("USGS quakes", model.usgs_stream_status.as_str()),
+                ("Open events", model.open_events_stream_status.as_str()),
                 ("Camera registry", model.camera_registry_status.as_str()),
                 (
                     "Terrain",

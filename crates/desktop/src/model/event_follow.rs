@@ -455,15 +455,13 @@ impl Flight {
         let tilt_wave_amp = tilt_sign * (0.14 + 0.10 * u0).min(tilt_margin);
         let omega_t = 0.14;
 
-        // Gentle regional Lissajous pan drift around the event, scaled to landing
-        // span and tapered cleanly near the poles.
-        let half_deg = (landing_range_m * 0.3443 / 111_320.0).clamp(0.015, 1.5);
-        let polar_scale = ((84.0 - lat.abs()) / 8.0).clamp(0.0, 1.0);
-        let pan_lat_amp = (half_deg * (0.09 + 0.06 * u2)).min(0.32) * polar_scale;
-        let pan_lon_amp =
-            (pan_lat_amp / lat.to_radians().cos().abs().max(0.20)).min(0.55) * polar_scale;
-        let omega_lat = 0.085;
-        let omega_lon = 0.058;
+        // Keep the orbital pivot locked dead-center on the event so the targeting
+        // BEAM strikes the event directly while the camera orbits 360°, changes
+        // altitude, and sweeps viewing angle around the surrounding region.
+        let pan_lat_amp = 0.0;
+        let pan_lon_amp = 0.0;
+        let omega_lat = 0.0;
+        let omega_lon = 0.0;
 
         let mut end = [
             lat,

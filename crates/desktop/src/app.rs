@@ -8,6 +8,7 @@ use crate::panels;
 use crate::panels::world_map::{contour_pass, globe_pass};
 use crate::submarine_cables;
 use crate::theme;
+use crate::open_events_stream;
 use crate::usgs_stream;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -132,6 +133,7 @@ impl DashboardApp {
         factal_stream::tick(&mut self.model);
         factal_stream::history_tick(&mut self.model);
         usgs_stream::tick(&mut self.model);
+        open_events_stream::tick(&mut self.model);
         self.seismic_stream.tick(ctx, &mut self.model.seismic);
         self.model.seismic.live_stations.tick(ctx, self.model.event_follow.enabled());
         if let Some((point, zoom)) = self.model.seismic.station_replay.tick(ctx.input(|i| i.time)) {
@@ -271,6 +273,7 @@ impl Drop for DashboardApp {
     fn drop(&mut self) {
         factal_stream::shutdown();
         usgs_stream::shutdown();
+        open_events_stream::shutdown();
         camera_registry::shutdown();
         deflock_source::shutdown();
         fire_source::shutdown();

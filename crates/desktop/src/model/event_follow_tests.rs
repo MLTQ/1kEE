@@ -650,10 +650,10 @@ fn follow_cinematography_varies_height_orbits_heading_and_sweeps_viewing_angle()
         (max_tilt - min_tilt) > 0.15 && min_tilt >= 0.20 && max_tilt <= 1.10,
         "expected dynamic viewing-angle sweep, got [{min_tilt}, {max_tilt}]"
     );
-    // Gently drifts across the surrounding region while keeping the event in view.
+    // Orbital pivot stays locked dead-center on the event (zero northward drift).
+    let expected_lat = events[0].location.lat as f64;
     assert!(
-        (max_lat - min_lat) > 0.005,
-        "expected gentle regional pan drift, got {} deg",
-        max_lat - min_lat
+        (min_lat - expected_lat).abs() < 1e-4 && (max_lat - expected_lat).abs() < 1e-4,
+        "expected orbital pivot locked on event lat {expected_lat}, got [{min_lat}, {max_lat}]"
     );
 }

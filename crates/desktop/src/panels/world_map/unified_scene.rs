@@ -1106,6 +1106,28 @@ pub fn paint(
         }
     }
 
+    let beam_elev = if model.show_beam {
+        let srtm_elev = if model.active_body == ActiveBody::Earth {
+            super::srtm_stream::peek_elevation_m(selected_root, center_f32).or_else(|| {
+                super::srtm_stream::request_elevation_preload(selected_root, center_f32);
+                None
+            })
+        } else {
+            None
+        };
+        srtm_elev
+            .or_else(|| {
+                contour_elevation_near_target(
+                    model.active_body,
+                    center_f32,
+                    (half_deg * 0.08).clamp(0.004, 0.25),
+                )
+            })
+            .or(Some(0.0))
+    } else {
+        None
+    };
+
     let event_markers: Vec<MapMarker> = if !model.show_event_markers
         || model.replay_mode
         || model.follow_recaps.active.is_some()
@@ -1116,12 +1138,25 @@ pub fn paint(
         model
             .map_events()
             .filter_map(|event| {
-                let base = proj.project_surface(event.location).filter(|p| p.front_facing)?;
+                let is_selected = selected_event_id == Some(event.id.as_str());
+                // Align event marker base with 3D terrain elevation (matching the BEAM
+                // strike when centered on an event so oblique views never show a vertical offset).
+                let base_elev = super::srtm_stream::peek_elevation_m(selected_root, event.location)
+                    .or_else(|| {
+                        (is_selected
+                            && (event.location.lat - center_f32.lat).abs() < 0.005
+                            && (event.location.lon - center_f32.lon).abs() < 0.005)
+                            .then_some(beam_elev.unwrap_or(0.0))
+                    })
+                    .unwrap_or(0.0) as f64;
+                let base = proj
+                    .project_geo(event.location.lat as f64, event.location.lon as f64, base_elev)
+                    .filter(|p| p.front_facing)?;
                 let tip = proj
                     .project_elevated_radial(
                         event.location.lat as f64,
                         event.location.lon as f64,
-                        0.0,
+                        base_elev,
                         spire_scale_m,
                     )
                     .map(|p| p.pos)
@@ -1135,7 +1170,7 @@ pub fn paint(
                     },
                     tip,
                     event,
-                    selected_event_id == Some(event.id.as_str()),
+                    is_selected,
                     time,
                     model.marker_scale(),
                 );
@@ -1328,28 +1363,10 @@ pub fn paint(
     }
 
     // Targeting BEAM — projects at actual terrain elevation so the ground-strike
-    // rises and falls over ridges and valleys as the map moves beneath it.
-    let beam_elev = if model.show_beam {
-        let srtm_elev = if model.active_body == ActiveBody::Earth {
-            super::srtm_stream::peek_elevation_m(selected_root, center_f32).or_else(|| {
-                super::srtm_stream::request_elevation_preload(selected_root, center_f32);
-                None
-            })
-        } else {
-            None
-        };
-        let elev = srtm_elev.or_else(|| {
-            contour_elevation_near_target(
-                model.active_body,
-                center_f32,
-                (half_deg * 0.08).clamp(0.004, 0.25),
-            )
-        });
-        draw_unified_beam(painter, rect, &proj, elev.unwrap_or(0.0));
-        elev.or(Some(0.0))
-    } else {
-        None
-    };
+    // rises and falls over ridges and valleys and aligns with centered event spires.
+    if let Some(elev) = beam_elev {
+        draw_unified_beam(painter, rect, &proj, elev);
+    }
 
     // HUD frame & continuous scale legend
     if !model.obs_view {

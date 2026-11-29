@@ -286,6 +286,7 @@ pub struct AppModel {
     pub activity_log: Vec<String>,
     pub factal_stream_status: String,
     pub usgs_stream_status: String,
+    pub open_events_stream_status: String,
     pub camera_registry_status: String,
     /// True while a background camera registry poll is discovering or checking feeds.
     pub camera_registry_scanning: bool,
@@ -558,6 +559,7 @@ impl AppModel {
             // The USGS quake feed is public and keyless; polling starts
             // immediately.
             usgs_stream_status: "syncing".into(),
+            open_events_stream_status: "syncing".into(),
             camera_registry_status: if windy_webcams_api_key.is_empty()
                 && ny511_api_key.is_empty()
                 && !eyes_on_enabled
@@ -942,11 +944,11 @@ impl AppModel {
         self.event_follow.observe(&events);
         // Preserve records from the independently refreshed public sources.
         let mut merged = events;
-        merged.extend(
-            self.events
-                .drain(..)
-                .filter(|event| event.id.starts_with(USGS_EVENT_PREFIX) || event.is_ghostmaps()),
-        );
+        merged.extend(self.events.drain(..).filter(|event| {
+            event.id.starts_with(USGS_EVENT_PREFIX)
+                || crate::open_events_stream::is_open_event_id(&event.id)
+                || event.is_ghostmaps()
+        }));
         self.replace_events(merged);
     }
 
@@ -957,6 +959,16 @@ impl AppModel {
             .events
             .drain(..)
             .filter(|event| !event.id.starts_with(USGS_EVENT_PREFIX))
+            .collect();
+        merged.extend(events);
+        self.replace_events(merged);
+    }
+
+    pub fn replace_open_events(&mut self, events: Vec<EventRecord>) {
+        let mut merged: Vec<EventRecord> = self
+            .events
+            .drain(..)
+            .filter(|event| !crate::open_events_stream::is_open_event_id(&event.id))
             .collect();
         merged.extend(events);
         self.replace_events(merged);

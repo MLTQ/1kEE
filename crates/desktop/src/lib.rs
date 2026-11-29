@@ -30,6 +30,7 @@ mod gpu_config;
 mod model;
 mod moving_tracks;
 pub(crate) mod narrator;
+pub mod open_events_stream;
 mod osm_ingest;
 mod panels;
 mod planet_ephemeris;

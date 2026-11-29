@@ -36,6 +36,8 @@ const MAX_STOP_COOLDOWN: usize = 16;
 pub enum SignalDomain {
     Factal,
     Seismic,
+    NaturalHazard,
+    SevereWeather,
     ThermalFire,
     GhostMaps,
     LiveCameras,
@@ -48,6 +50,8 @@ impl SignalDomain {
         match self {
             Self::Factal => "FACTAL",
             Self::Seismic => "SEISMIC",
+            Self::NaturalHazard => "HAZARD",
+            Self::SevereWeather => "WEATHER",
             Self::ThermalFire => "FIRMS FIRE",
             Self::GhostMaps => "GHOSTMAPS",
             Self::LiveCameras => "CAMS",
@@ -433,7 +437,8 @@ impl ConvergenceState {
             })
             .collect();
 
-        // Filter candidate anchor events: Factal, significant USGS quakes (M3.5+), GhostMaps.
+        // Filter candidate anchor events: Factal, USGS/EMSC quakes (M3.5+),
+        // GDACS disasters, NASA EONET hazards, NOAA/NWS severe weather alerts, GhostMaps.
         let mut eligible: Vec<(&EventRecord, i64, f32, SignalDomain, Option<f32>)> = Vec::new();
         for event in events {
             if !valid_location(event.location) {
@@ -443,13 +448,39 @@ impl ConvergenceState {
                 let ts = event_unix(event, now_unix);
                 let sev = factal_severity_base(event);
                 eligible.push((event, ts, sev, SignalDomain::Factal, None));
-            } else if event.id.starts_with("usgs-") {
+            } else if event.id.starts_with("usgs-")
+                || event.id.starts_with(crate::open_events_stream::EMSC_EVENT_PREFIX)
+            {
                 let mag = parse_quake_magnitude(&event.title).unwrap_or(2.5);
                 if mag >= 3.5 {
                     let ts = event_unix(event, now_unix);
                     let base = quake_base_score(mag);
                     eligible.push((event, ts, base, SignalDomain::Seismic, Some(mag)));
                 }
+            } else if event.id.starts_with(crate::open_events_stream::GDACS_EVENT_PREFIX) {
+                let ts = event_unix(event, now_unix);
+                let base = match event.severity {
+                    EventSeverity::Critical => 8.5,
+                    EventSeverity::Elevated => 5.0,
+                    _ => 2.5,
+                };
+                eligible.push((event, ts, base, SignalDomain::NaturalHazard, None));
+            } else if event.id.starts_with(crate::open_events_stream::EONET_EVENT_PREFIX) {
+                let ts = event_unix(event, now_unix);
+                let base = match event.severity {
+                    EventSeverity::Critical => 6.0,
+                    EventSeverity::Elevated => 4.0,
+                    _ => 2.2,
+                };
+                eligible.push((event, ts, base, SignalDomain::NaturalHazard, None));
+            } else if event.id.starts_with(crate::open_events_stream::NWS_EVENT_PREFIX) {
+                let ts = event_unix(event, now_unix);
+                let base = match event.severity {
+                    EventSeverity::Critical => 7.5,
+                    EventSeverity::Elevated => 4.2,
+                    _ => 2.0,
+                };
+                eligible.push((event, ts, base, SignalDomain::SevereWeather, None));
             } else if event.is_ghostmaps() {
                 let ts = event_unix(event, now_unix);
                 eligible.push((event, ts, 2.0, SignalDomain::GhostMaps, None));
