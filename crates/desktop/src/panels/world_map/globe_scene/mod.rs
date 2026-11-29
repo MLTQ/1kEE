@@ -272,10 +272,6 @@ pub(super) fn paint_with_layout(
         );
     }
 
-    if model.show_reticle {
-        draw_hud_frame(painter, rect);
-    }
-
     let contour_stroke_width_px = model.contour_stroke_width_px(painter.ctx().pixels_per_point());
     if model.active_body == crate::model::ActiveBody::Earth {
         if model.map_theme == theme::MapTheme::Atlas {
@@ -387,10 +383,6 @@ pub(super) fn paint_with_layout(
     // ── GeoJSON user overlay layers ────────────────────────────────────────
     if !model.geojson_layers.is_empty() {
         geography::draw_geojson_layers(painter, &layout, &model.globe_view, &model.geojson_layers, None);
-    }
-
-    if model.show_reticle {
-        draw_zoom_crosshair(painter, &layout, &model.globe_view, time);
     }
 
     // ── CPU graticule — drawn after all terrain/bathy layers so it sits on top ──

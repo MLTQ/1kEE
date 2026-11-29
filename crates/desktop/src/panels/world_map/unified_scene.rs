@@ -1327,7 +1327,31 @@ pub fn paint(
         }
     }
 
-    // HUD frame, reticle & continuous scale legend
+    // Targeting BEAM — projects at actual terrain elevation so the ground-strike
+    // rises and falls over ridges and valleys as the map moves beneath it.
+    let beam_elev = if model.show_beam {
+        let srtm_elev = if model.active_body == ActiveBody::Earth {
+            super::srtm_stream::peek_elevation_m(selected_root, center_f32).or_else(|| {
+                super::srtm_stream::request_elevation_preload(selected_root, center_f32);
+                None
+            })
+        } else {
+            None
+        };
+        let elev = srtm_elev.or_else(|| {
+            contour_elevation_near_target(
+                model.active_body,
+                center_f32,
+                (half_deg * 0.08).clamp(0.004, 0.25),
+            )
+        });
+        draw_unified_beam(painter, rect, &proj, elev.unwrap_or(0.0));
+        elev.or(Some(0.0))
+    } else {
+        None
+    };
+
+    // HUD frame & continuous scale legend
     if !model.obs_view {
         painter.rect_stroke(
             rect.shrink(6.0),
@@ -1335,22 +1359,8 @@ pub fn paint(
             egui::Stroke::new(0.7, theme::topo_color().gamma_multiply(0.45)),
             egui::StrokeKind::Outside,
         );
-        if model.show_reticle {
-            draw_hud_corners(painter, rect);
-        }
         draw_unified_legend(painter, rect, &proj, model);
     }
-
-    let beam_elev = if model.active_body == ActiveBody::Earth && model.show_beam {
-        // Non-blocking peek + async preload so the UI thread NEVER stalls on
-        // SRTM TIFF decode or 3DEP network fetches.
-        super::srtm_stream::peek_elevation_m(selected_root, center_f32).or_else(|| {
-            super::srtm_stream::request_elevation_preload(selected_root, center_f32);
-            None
-        })
-    } else {
-        None
-    };
 
     GlobeScene {
         event_markers,
@@ -1485,22 +1495,112 @@ fn draw_arcgis_unified(
     out
 }
 
-fn draw_hud_corners(painter: &egui::Painter, rect: egui::Rect) {
-    for &(x, y, dx, dy) in &[
-        (rect.left() + 18.0, rect.top() + 18.0, 28.0, 16.0),
-        (rect.right() - 18.0, rect.top() + 18.0, -28.0, 16.0),
-        (rect.left() + 18.0, rect.bottom() - 18.0, 28.0, -16.0),
-        (rect.right() - 18.0, rect.bottom() - 18.0, -28.0, -16.0),
-    ] {
-        painter.line_segment(
-            [egui::pos2(x, y), egui::pos2(x + dx, y)],
-            egui::Stroke::new(1.0, theme::topo_color()),
-        );
-        painter.line_segment(
-            [egui::pos2(x, y), egui::pos2(x, y + dy)],
-            egui::Stroke::new(1.0, theme::topo_color()),
-        );
+fn contour_elevation_near_target(
+    body: ActiveBody,
+    target: GeoPoint,
+    margin_deg: f32,
+) -> Option<f32> {
+    let pyr = contour_pyramid().lock().ok()?;
+    let body_key = body as u8;
+    let query = [
+        target.lon - margin_deg,
+        target.lat - margin_deg,
+        target.lon + margin_deg,
+        target.lat + margin_deg,
+    ];
+    let mut best_bucket = i32::MIN;
+    let mut max_elev: Option<f32> = None;
+    for (&(b, zb, _, _), tile) in &pyr.tiles {
+        if b != body_key || zb < best_bucket {
+            continue;
+        }
+        if let Some(tb) = tile.bounds
+            && !bounds_intersect(tb, query)
+        {
+            continue;
+        }
+        let mut tile_max: Option<f32> = None;
+        for c in tile.contours.iter() {
+            if tile_max.is_some_and(|m| c.elevation_m <= m) {
+                continue;
+            }
+            if c.points.iter().any(|p| {
+                p.lat >= query[1] && p.lat <= query[3] && p.lon >= query[0] && p.lon <= query[2]
+            }) {
+                tile_max = Some(c.elevation_m);
+            }
+        }
+        if let Some(elev) = tile_max {
+            if zb > best_bucket {
+                best_bucket = zb;
+                max_elev = Some(elev);
+            } else {
+                max_elev = Some(max_elev.map_or(elev, |m| m.max(elev)));
+            }
+        }
     }
+    max_elev
+}
+
+fn beam_ground_pos(proj: &MapProjection, rect: egui::Rect, elevation_m: f32) -> egui::Pos2 {
+    proj.project_geo(proj.target_geo.lat, proj.target_geo.lon, elevation_m as f64)
+        .filter(|p| p.front_facing)
+        .map(|p| p.pos)
+        .unwrap_or_else(|| rect.center())
+}
+
+fn draw_unified_beam(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    proj: &MapProjection,
+    elevation_m: f32,
+) {
+    let cherry = egui::Color32::from_rgb(210, 18, 50);
+    let ground = beam_ground_pos(proj, rect, elevation_m);
+    let sky_top = egui::pos2(ground.x, rect.top() + 14.0);
+    let mid = egui::pos2(ground.x, egui::lerp(sky_top.y..=ground.y, 0.45));
+    let lower = egui::pos2(ground.x, egui::lerp(sky_top.y..=ground.y, 0.28));
+
+    // Wide outer atmospheric glow
+    painter.line_segment(
+        [sky_top, ground],
+        egui::Stroke::new(8.0_f32, cherry.gamma_multiply(0.05)),
+    );
+    // Mid glow — brighter toward ground
+    painter.line_segment(
+        [mid, ground],
+        egui::Stroke::new(4.5_f32, cherry.gamma_multiply(0.14)),
+    );
+    // Crisp layered beam core
+    painter.line_segment(
+        [sky_top, ground],
+        egui::Stroke::new(1.1_f32, cherry.gamma_multiply(0.32)),
+    );
+    painter.line_segment(
+        [lower, ground],
+        egui::Stroke::new(1.1_f32, cherry.gamma_multiply(0.68)),
+    );
+    // Horizontal ground-strike tick
+    let tick = 9.0_f32;
+    painter.line_segment(
+        [
+            egui::pos2(ground.x - tick, ground.y),
+            egui::pos2(ground.x + tick, ground.y),
+        ],
+        egui::Stroke::new(1.3_f32, cherry.gamma_multiply(0.90)),
+    );
+    // Contact glow halo, ring, and hot core
+    painter.circle_stroke(
+        ground,
+        6.5_f32,
+        egui::Stroke::new(4.0_f32, cherry.gamma_multiply(0.10)),
+    );
+    painter.circle_stroke(
+        ground,
+        5.0_f32,
+        egui::Stroke::new(1.2_f32, cherry.gamma_multiply(0.78)),
+    );
+    painter.circle_filled(ground, 1.8_f32, cherry);
 }
 
 fn draw_unified_legend(
@@ -1669,5 +1769,24 @@ mod tests {
         assert!(bucket_min_chord_deg(REGIONAL_BUCKET) > bucket_min_chord_deg(0));
         assert!(bucket_min_chord_deg(0) > 0.0);
         assert_eq!(bucket_min_chord_deg(1), 0.0);
+    }
+
+    #[test]
+    fn unified_beam_rises_with_terrain_elevation_at_oblique_tilt() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let mut view = crate::model::GlobeViewState::from_focus(GeoPoint {
+            lat: 45.8,
+            lon: 6.9,
+        });
+        view.range_m = 40_000.0;
+        view.tilt = 0.85;
+        let proj = MapProjection::from_view(&view, ActiveBody::Earth, rect, 1.0);
+        let sea = beam_ground_pos(&proj, rect, 0.0);
+        let peak = beam_ground_pos(&proj, rect, 4_800.0);
+        assert!(
+            peak.y < sea.y - 20.0,
+            "expected elevated beam strike above sea level: peak={peak:?} sea={sea:?}"
+        );
+        assert!((peak.x - sea.x).abs() < 1.0);
     }
 }

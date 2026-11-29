@@ -100,7 +100,7 @@ pub(crate) fn map_controls(ui: &mut egui::Ui, model: &mut AppModel) {
     world_map::swot_controls(ui, model);
     world_map::gravity_controls(ui, model);
     ui.checkbox(&mut model.show_graticule, "Graticule");
-    ui.checkbox(&mut model.show_reticle, "Reticle");
+    ui.checkbox(&mut model.show_beam, "Beam");
     ui.add_space(4.0);
     section_label(ui, "TERRAIN ANALYTICS");
     ui.horizontal_wrapped(|ui| {

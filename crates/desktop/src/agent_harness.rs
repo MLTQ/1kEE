@@ -85,7 +85,7 @@ pub struct LayerControl {
     pub bathymetry: Option<bool>,
     pub contours: Option<bool>,
     pub graticule: Option<bool>,
-    pub reticle: Option<bool>,
+    pub beam: Option<bool>,
     pub roads: Option<bool>,
     pub minor_roads: Option<bool>,
     pub railways: Option<bool>,
@@ -1077,7 +1077,7 @@ fn apply_layer_control(l: LayerControl, model: &mut AppModel) {
     if let Some(v) = l.bathymetry { model.show_bathymetry = v; }
     if let Some(v) = l.contours { model.show_contours = v; }
     if let Some(v) = l.graticule { model.show_graticule = v; }
-    if let Some(v) = l.reticle { model.show_reticle = v; }
+    if let Some(v) = l.beam { model.show_beam = v; }
     if let Some(v) = l.roads { model.show_major_roads = v; }
     if let Some(v) = l.minor_roads { model.show_minor_roads = v; }
     if let Some(v) = l.railways { model.show_rail = v; }
@@ -1137,7 +1137,7 @@ fn capabilities_json() -> &'static str {
     "GET /v1/screenshot": "Latest map viewport JPEG image (image/jpeg).",
     "GET /v1/events/stream": "Server-Sent Events stream for focus_changed and new_event.",
     "POST /v1/camera": "Body JSON: { lat, lon, mode ('globe'|'local'), body ('earth'|'moon'|'mars'), zoom, local_yaw, local_pitch, layer_spread, duration_secs, select_event_id, open_brief, open_camera_id, close_camera }",
-    "POST /v1/layers": "Body JSON: { theme, terrain_analysis ('off'|'slope'|'aspect'|'ridgelines'), tanaka_contours, contour_labels, viewshed, viewshed_follow_center, viewshed_radius_km, viewshed_observer_height_m, events, webcams, camera_links, coastlines, bathymetry, contours, graticule, reticle, roads, minor_roads, railways, airports, water, buildings, trees, admin_boundaries, flights, ships, fires, power, military, submarine_cables, swot, gravity, lidar, atlas_light_mode ('studio'|'sun'), atlas_azimuth_deg, atlas_altitude_deg, atlas_relief_strength, follow_events, meander }",
+    "POST /v1/layers": "Body JSON: { theme, terrain_analysis ('off'|'slope'|'aspect'|'ridgelines'), tanaka_contours, contour_labels, viewshed, viewshed_follow_center, viewshed_radius_km, viewshed_observer_height_m, events, webcams, camera_links, coastlines, bathymetry, contours, graticule, beam, roads, minor_roads, railways, airports, water, buildings, trees, admin_boundaries, flights, ships, fires, power, military, submarine_cables, swot, gravity, lidar, atlas_light_mode ('studio'|'sun'), atlas_azimuth_deg, atlas_altitude_deg, atlas_relief_strength, follow_events, meander }",
     "POST /v1/narrate": "Body JSON: { text, source?, priority? ('normal'|'high'), voice_preset?, ref_audio?, ref_text?, language?, seed? }",
     "POST /v1/annotate": "Body JSON: { lat, lon, label, ttl_secs? }",
     "POST /v1/annotations/clear": "Clears all agent map annotations."
