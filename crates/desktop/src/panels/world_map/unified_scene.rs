@@ -14,6 +14,7 @@ use crate::theme;
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use tile_archive::contour_grid::{Bounds as GeoRect, clip_line};
 
 use super::contour_asset::{self, ContourPath};
 use super::gebco_depth_fill;
@@ -43,12 +44,22 @@ fn rtc_batch_cache() -> &'static Mutex<RtcBatchCache> {
     })
 }
 
+const RECT_EPS: f64 = 1e-5;
+
 #[derive(Clone)]
 struct RetainedTile {
     id: super::local_contour_pass::LocalTileId,
     contours: Arc<Vec<ContourPath>>,
-    bounds: Option<[f32; 4]>,
+    rect: Option<GeoRect>,
     last_used: u64,
+    clipped: Option<(Vec<GeoRect>, Arc<Vec<ContourPath>>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EarthTierSelection {
+    source_zoom: f32,
+    target_bucket: i32,
+    load_radius: i32,
 }
 
 /// Keeps loaded contour tiles across zoom-in and zoom-out until replaced by
@@ -57,6 +68,7 @@ struct RetainedTile {
 struct RetainedContourPyramid {
     tick: u64,
     tiles: HashMap<(u8, i32, i32, i32), RetainedTile>,
+    last_earth_tier: Option<EarthTierSelection>,
 }
 
 fn contour_pyramid() -> &'static Mutex<RetainedContourPyramid> {
@@ -67,44 +79,229 @@ fn contour_pyramid() -> &'static Mutex<RetainedContourPyramid> {
 pub(crate) fn clear_retained_contours() {
     if let Some(p) = contour_pyramid().lock().ok().as_mut() {
         p.tiles.clear();
+        p.last_earth_tier = None;
     }
     if let Ok(mut cache) = rtc_batch_cache().lock() {
         cache.entries.clear();
     }
 }
 
-fn bounds_intersect(a: [f32; 4], b: [f32; 4]) -> bool {
-    let center_lon = (b[0] + b[2]) * 0.5;
-    let shift = ((center_lon - (a[0] + a[2]) * 0.5) / 360.0).round() * 360.0;
-    let aw = a[0] + shift;
-    let ae = a[2] + shift;
-    ae > b[0] && aw < b[2] && a[3] > b[1] && a[1] < b[3]
+fn rect_from_f32(b: [f32; 4]) -> GeoRect {
+    GeoRect {
+        min_lon: f64::from(b[0]),
+        min_lat: f64::from(b[1]),
+        max_lon: f64::from(b[2]),
+        max_lat: f64::from(b[3]),
+    }
 }
 
-fn bounds_contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
-    let center_lon = (outer[0] + outer[2]) * 0.5;
-    let shift = ((center_lon - (inner[0] + inner[2]) * 0.5) / 360.0).round() * 360.0;
-    let iw = inner[0] + shift;
-    let ie = inner[2] + shift;
-    iw >= outer[0] && ie <= outer[2] && inner[1] >= outer[1] && inner[3] <= outer[3]
+fn rect_intersects(a: GeoRect, b: GeoRect) -> bool {
+    let shift =
+        (((b.min_lon + b.max_lon) * 0.5 - (a.min_lon + a.max_lon) * 0.5) / 360.0).round() * 360.0;
+    let aw = a.min_lon + shift;
+    let ae = a.max_lon + shift;
+    ae > b.min_lon + RECT_EPS
+        && aw < b.max_lon - RECT_EPS
+        && a.max_lat > b.min_lat + RECT_EPS
+        && a.min_lat < b.max_lat - RECT_EPS
 }
 
-fn contour_bounds(contours: &[ContourPath]) -> Option<[f32; 4]> {
-    let mut w = f32::INFINITY;
-    let mut s = f32::INFINITY;
-    let mut e = f32::NEG_INFINITY;
-    let mut n = f32::NEG_INFINITY;
-    for c in contours {
-        for p in &c.points {
-            if p.lat.is_finite() && p.lon.is_finite() {
-                w = w.min(p.lon);
-                e = e.max(p.lon);
-                s = s.min(p.lat);
-                n = n.max(p.lat);
+fn subtract_rect(a: GeoRect, b: GeoRect) -> Vec<GeoRect> {
+    let shift =
+        (((a.min_lon + a.max_lon) * 0.5 - (b.min_lon + b.max_lon) * 0.5) / 360.0).round() * 360.0;
+    let bw = b.min_lon + shift;
+    let be = b.max_lon + shift;
+    let left = a.min_lon.max(bw);
+    let right = a.max_lon.min(be);
+    let bottom = a.min_lat.max(b.min_lat);
+    let top = a.max_lat.min(b.max_lat);
+    if left >= right - RECT_EPS || bottom >= top - RECT_EPS {
+        return vec![a];
+    }
+    [
+        GeoRect { max_lon: left, ..a },
+        GeoRect {
+            min_lon: right,
+            ..a
+        },
+        GeoRect {
+            min_lon: left,
+            max_lon: right,
+            max_lat: bottom,
+            ..a
+        },
+        GeoRect {
+            min_lon: left,
+            max_lon: right,
+            min_lat: top,
+            ..a
+        },
+    ]
+    .into_iter()
+    .filter(|r| r.max_lon - r.min_lon > RECT_EPS && r.max_lat - r.min_lat > RECT_EPS)
+    .collect()
+}
+
+/// Merge adjacent/overlapping axis-aligned rectangles horizontally and vertically
+/// so a contiguous grid of fine tiles collapses into a minimal set of rects before
+/// subtracting them from coarser fallback tiles.
+fn coalesce_rects(rects: &mut Vec<GeoRect>) {
+    if rects.len() <= 1 {
+        return;
+    }
+    let key = |v: f64| (v * 1e4).round() as i64;
+    loop {
+        let before = rects.len();
+        rects.sort_by(|a, b| {
+            key(a.min_lat)
+                .cmp(&key(b.min_lat))
+                .then_with(|| key(a.max_lat).cmp(&key(b.max_lat)))
+                .then_with(|| a.min_lon.total_cmp(&b.min_lon))
+        });
+        let mut merged: Vec<GeoRect> = Vec::with_capacity(rects.len());
+        for r in rects.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && (last.min_lat - r.min_lat).abs() <= RECT_EPS
+                && (last.max_lat - r.max_lat).abs() <= RECT_EPS
+                && r.min_lon <= last.max_lon + RECT_EPS
+            {
+                last.max_lon = last.max_lon.max(r.max_lon);
+            } else {
+                merged.push(r);
+            }
+        }
+        *rects = merged;
+
+        rects.sort_by(|a, b| {
+            key(a.min_lon)
+                .cmp(&key(b.min_lon))
+                .then_with(|| key(a.max_lon).cmp(&key(b.max_lon)))
+                .then_with(|| a.min_lat.total_cmp(&b.min_lat))
+        });
+        let mut merged: Vec<GeoRect> = Vec::with_capacity(rects.len());
+        for r in rects.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && (last.min_lon - r.min_lon).abs() <= RECT_EPS
+                && (last.max_lon - r.max_lon).abs() <= RECT_EPS
+                && r.min_lat <= last.max_lat + RECT_EPS
+            {
+                last.max_lat = last.max_lat.max(r.max_lat);
+            } else {
+                merged.push(r);
+            }
+        }
+        *rects = merged;
+
+        if rects.len() == before {
+            break;
+        }
+    }
+}
+
+fn clip_contours_to_rects(
+    contours: &Arc<Vec<ContourPath>>,
+    tile_rect: GeoRect,
+    regions: &[GeoRect],
+) -> Arc<Vec<ContourPath>> {
+    if contours.is_empty()
+        || (regions.len() == 1
+            && (regions[0].min_lon - tile_rect.min_lon).abs() <= RECT_EPS
+            && (regions[0].max_lon - tile_rect.max_lon).abs() <= RECT_EPS
+            && (regions[0].min_lat - tile_rect.min_lat).abs() <= RECT_EPS
+            && (regions[0].max_lat - tile_rect.max_lat).abs() <= RECT_EPS)
+    {
+        return Arc::clone(contours);
+    }
+    let mut clipped = Vec::new();
+    for contour in contours.iter() {
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let points: Vec<(f64, f64)> = contour
+            .points
+            .iter()
+            .filter(|p| p.lat.is_finite() && p.lon.is_finite())
+            .map(|p| {
+                let lon = f64::from(p.lon);
+                let lat = f64::from(p.lat);
+                min_lon = min_lon.min(lon);
+                max_lon = max_lon.max(lon);
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+                (lon, lat)
+            })
+            .collect();
+        if points.len() < 2 {
+            continue;
+        }
+        for &region in regions {
+            if max_lon < region.min_lon
+                || min_lon > region.max_lon
+                || max_lat < region.min_lat
+                || min_lat > region.max_lat
+            {
+                continue;
+            }
+            for part in clip_line(&points, region) {
+                let mut out: Vec<GeoPoint> = part
+                    .into_iter()
+                    .map(|(lon, lat)| GeoPoint {
+                        lon: lon as f32,
+                        lat: lat as f32,
+                    })
+                    .collect();
+                out.dedup_by(|a, b| a.lon == b.lon && a.lat == b.lat);
+                if out.len() >= 2 {
+                    clipped.push(ContourPath {
+                        elevation_m: contour.elevation_m,
+                        points: out,
+                    });
+                }
             }
         }
     }
-    (w.is_finite() && s.is_finite() && e >= w && n >= s).then_some([w, s, e, n])
+    Arc::new(clipped)
+}
+
+fn tile_core_rect(body: ActiveBody, id: super::local_contour_pass::LocalTileId) -> GeoRect {
+    let idx = id.zoom_bucket.clamp(0, 10) as usize;
+    let zoom = super::srtm_focus_cache::zoom::ZOOMS[idx];
+    let spec = match body {
+        ActiveBody::Earth => super::srtm_focus_cache::zoom::spec_for_zoom(zoom),
+        ActiveBody::Moon => super::srtm_focus_cache::zoom::lunar_spec_for_zoom(zoom),
+        ActiveBody::Mars => super::srtm_focus_cache::zoom::mars_spec_for_zoom(zoom),
+    };
+    let step = f64::from(spec.half_extent_deg * 0.45);
+    GeoRect {
+        min_lon: (f64::from(id.lon_bucket) - 0.5) * step,
+        max_lon: (f64::from(id.lon_bucket) + 0.5) * step,
+        min_lat: (f64::from(id.lat_bucket) - 0.5) * step,
+        max_lat: (f64::from(id.lat_bucket) + 0.5) * step,
+    }
+}
+
+fn contour_bounds(contours: &[ContourPath]) -> Option<GeoRect> {
+    let mut w = f64::INFINITY;
+    let mut s = f64::INFINITY;
+    let mut e = f64::NEG_INFINITY;
+    let mut n = f64::NEG_INFINITY;
+    for c in contours {
+        for p in &c.points {
+            if p.lat.is_finite() && p.lon.is_finite() {
+                w = w.min(f64::from(p.lon));
+                e = e.max(f64::from(p.lon));
+                s = s.min(f64::from(p.lat));
+                n = n.max(f64::from(p.lat));
+            }
+        }
+    }
+    (w.is_finite() && s.is_finite() && e >= w && n >= s).then_some(GeoRect {
+        min_lon: w,
+        min_lat: s,
+        max_lon: e,
+        max_lat: n,
+    })
 }
 
 /// Select the planetary vector contour LOD tier (`0 = planet`, `1 = hemisphere`,
@@ -147,20 +344,126 @@ fn include_global_bathy(elev_m: f32, lod: u8) -> bool {
 /// index contours so continental/regional views stay crisp and uncluttered.
 const REGIONAL_BUCKET: i32 = -1;
 
+fn earth_bucket_step_deg(bucket: i32) -> f32 {
+    let idx = bucket.clamp(0, 10) as usize;
+    let zoom = super::srtm_focus_cache::zoom::ZOOMS[idx];
+    super::srtm_focus_cache::half_extent_for_zoom(zoom) * 0.45
+}
+
+/// Estimate the ground half-extent (in degrees from target) that a single uniform
+/// LOD tier must cover under the current oblique tilt, aspect ratio, and latitude,
+/// clamped against extreme horizon rays.
+fn oblique_half_extent_deg(
+    half_deg: f32,
+    tilt_rad: f32,
+    aspect: f32,
+    target_lat_deg: f32,
+    target_lon_deg: f32,
+    visible: Option<[f32; 4]>,
+) -> f32 {
+    let min_half = half_deg * 1.15;
+    let max_half = half_deg * 3.6;
+    if let Some([w, s, e, n]) = visible {
+        let lat_span = (n - target_lat_deg).abs().max((target_lat_deg - s).abs());
+        let lon_span = if e - w >= 180.0 {
+            180.0
+        } else {
+            let wrap_dlon =
+                |lon: f32| ((lon - target_lon_deg + 180.0).rem_euclid(360.0) - 180.0).abs();
+            wrap_dlon(e).max(wrap_dlon(w))
+        };
+        return lat_span.max(lon_span).clamp(min_half, max_half);
+    }
+    let cos_lat = target_lat_deg.to_radians().cos().abs().max(0.35);
+    let horiz_half = half_deg * aspect.max(1.0) / cos_lat;
+    let tilt_boost = 1.0 + 0.55 * tilt_rad.sin().max(0.0);
+    (horiz_half * tilt_boost).clamp(min_half, max_half)
+}
+
+/// Select `(source_zoom, target_bucket, load_radius)` for Earth vector contours
+/// so the chosen tier actually covers `effective_half_deg` within a bounded ring
+/// budget, with hysteresis against `previous` to stop bucket thrashing during
+/// Follow Events dwell altitude waves.
+fn select_earth_contour_tier(
+    half_deg: f32,
+    local_zoom: f32,
+    effective_half_deg: f32,
+    previous: Option<EarthTierSelection>,
+) -> Option<EarthTierSelection> {
+    let global_cutoff = if previous.is_some() { 10.4 } else { 10.0 };
+    if half_deg > global_cutoff {
+        return None;
+    }
+
+    let want_regional = match previous.map(|p| p.target_bucket) {
+        Some(REGIONAL_BUCKET) => half_deg > 4.0,
+        Some(_) => half_deg > 4.5,
+        None => half_deg > 4.2,
+    };
+    if want_regional {
+        let step0 = earth_bucket_step_deg(0);
+        let load_radius = (effective_half_deg / step0).ceil().clamp(3.0, 6.0) as i32;
+        return Some(EarthTierSelection {
+            source_zoom: 0.5,
+            target_bucket: REGIONAL_BUCKET,
+            load_radius,
+        });
+    }
+
+    let want_bucket0 = match previous.map(|p| p.target_bucket) {
+        Some(0) => half_deg > 2.2,
+        Some(b) if b > 0 => half_deg > 2.6,
+        _ => half_deg > 2.4,
+    };
+    if want_bucket0 {
+        let step0 = earth_bucket_step_deg(0);
+        let load_radius = (effective_half_deg / step0).ceil().clamp(3.0, 6.0) as i32;
+        return Some(EarthTierSelection {
+            source_zoom: 0.5,
+            target_bucket: 0,
+            load_radius,
+        });
+    }
+
+    let rz = local_terrain_scene::local_render_zoom(local_zoom).max(1.0);
+    let nominal = super::srtm_focus_cache::zoom_bucket_for_zoom(rz).clamp(0, 10) as usize;
+    let radius_for = |bucket: usize| -> i32 {
+        (effective_half_deg / earth_bucket_step_deg(bucket as i32))
+            .ceil()
+            .clamp(2.0, 7.0) as i32
+    };
+    let desired = (0..=nominal).rev().find(|&i| radius_for(i) <= 4).unwrap_or(0);
+    let chosen = if let Some(prev) = previous
+        && prev.target_bucket >= 0
+    {
+        let prev_b = (prev.target_bucket as usize).min(10);
+        if prev_b > desired && prev_b <= nominal + 1 && radius_for(prev_b) <= 5 {
+            prev_b
+        } else if prev_b < desired && desired <= prev_b + 1 && radius_for(desired) > 3 {
+            prev_b
+        } else {
+            desired
+        }
+    } else {
+        desired
+    };
+    let source_zoom = super::srtm_focus_cache::zoom::ZOOMS[chosen];
+    let max_r = if chosen == 0 { 6 } else { 5 };
+    let load_radius = radius_for(chosen).clamp(3, max_r);
+    Some(EarthTierSelection {
+        source_zoom,
+        target_bucket: chosen as i32,
+        load_radius,
+    })
+}
+
 /// Choose `(source_zoom, target_bucket)` for Earth vector contours from ground
 /// span: Global (`None`) -> Regional 400 m (`-1`) -> SRTM 200 m (`0`) ->
 /// SRTM/3DEP 100 m..0.5 m (`1..=10`).
+#[cfg(test)]
 fn earth_contour_tier(half_deg: f32, local_zoom: f32) -> Option<(f32, i32)> {
-    if half_deg > 10.0 {
-        None
-    } else if half_deg > 4.2 {
-        Some((0.5, REGIONAL_BUCKET))
-    } else if half_deg > 2.4 {
-        Some((0.5, 0))
-    } else {
-        let rz = local_terrain_scene::local_render_zoom(local_zoom).max(1.0);
-        Some((rz, super::srtm_focus_cache::zoom_bucket_for_zoom(rz)))
-    }
+    select_earth_contour_tier(half_deg, local_zoom, half_deg * 1.15, None)
+        .map(|s| (s.source_zoom, s.target_bucket))
 }
 
 fn bucket_include_elev(bucket: i32, elev_m: f32) -> bool {
@@ -335,12 +638,39 @@ fn cached_contour_batch(
 
 /// Record newly loaded tiles into the retained pyramid and return the composite
 /// display set: target-bucket tiles plus any retained tiles from coarser/finer
-/// buckets that intersect `visible` and aren't covered by target-bucket tiles.
+/// buckets clipped to the uncovered visible area (so no two LOD tiers ever
+/// double-draw over the same ground).
 fn retain_and_select_tiles(
     body: ActiveBody,
     target_bucket: i32,
     visible: Option<[f32; 4]>,
-    loaded: impl Iterator<Item = (super::local_contour_pass::LocalTileId, Arc<Vec<ContourPath>>, Option<[f32; 4]>)>,
+    loaded: impl Iterator<
+        Item = (
+            super::local_contour_pass::LocalTileId,
+            Arc<Vec<ContourPath>>,
+            Option<[f32; 4]>,
+        ),
+    >,
+) -> Vec<RetainedTile> {
+    retain_and_select_tiles_rects(
+        body,
+        target_bucket,
+        visible.map(rect_from_f32),
+        loaded.map(|(id, contours, bounds)| (id, contours, bounds.map(rect_from_f32))),
+    )
+}
+
+fn retain_and_select_tiles_rects(
+    body: ActiveBody,
+    target_bucket: i32,
+    visible: Option<GeoRect>,
+    loaded: impl Iterator<
+        Item = (
+            super::local_contour_pass::LocalTileId,
+            Arc<Vec<ContourPath>>,
+            Option<GeoRect>,
+        ),
+    >,
 ) -> Vec<RetainedTile> {
     let Ok(mut pyr) = contour_pyramid().lock() else {
         return Vec::new();
@@ -349,74 +679,145 @@ fn retain_and_select_tiles(
     let tick = pyr.tick;
 
     let body_key = body as u8;
-    let mut target_bounds: Vec<[f32; 4]> = Vec::new();
-    for (id, contours, explicit_bounds) in loaded {
-        if contours.is_empty() {
+    for (id, contours, explicit_rect) in loaded {
+        let rect = explicit_rect.or_else(|| contour_bounds(&contours));
+        if contours.is_empty() && rect.is_none() {
             continue;
         }
-        let bounds = explicit_bounds.or_else(|| contour_bounds(&contours));
         let key = (body_key, id.zoom_bucket, id.lat_bucket, id.lon_bucket);
-        pyr.tiles.insert(
-            key,
-            RetainedTile {
-                id,
-                contours,
-                bounds,
-                last_used: tick,
-            },
-        );
+        if let Some(existing) = pyr.tiles.get_mut(&key)
+            && Arc::ptr_eq(&existing.contours, &contours)
+            && existing.rect == rect
+        {
+            existing.last_used = tick;
+        } else {
+            pyr.tiles.insert(
+                key,
+                RetainedTile {
+                    id,
+                    contours,
+                    rect,
+                    last_used: tick,
+                    clipped: None,
+                },
+            );
+        }
     }
 
-    // Collect ready tiles at target_bucket intersecting the viewport.
+    // 1. Collect ready tiles at target_bucket intersecting the viewport.
+    //    Record coverage even for decoded-empty target tiles (ocean / flat terrain)
+    //    so stale coarser tiles underneath are properly clipped and dropped.
     let mut selected: Vec<RetainedTile> = Vec::new();
+    let mut covered: Vec<GeoRect> = Vec::new();
     for (&(b, zb, _, _), tile) in pyr.tiles.iter_mut() {
         if b != body_key || zb != target_bucket {
             continue;
         }
-        if let (Some(vis), Some(tb)) = (visible, tile.bounds)
-            && !bounds_intersect(tb, vis)
+        if let (Some(vis), Some(tr)) = (visible, tile.rect)
+            && !rect_intersects(tr, vis)
         {
             continue;
         }
         tile.last_used = tick;
-        if let Some(tb) = tile.bounds {
-            target_bounds.push(tb);
+        if let Some(tr) = tile.rect {
+            covered.push(tr);
         }
-        selected.push(tile.clone());
+        if !tile.contours.is_empty() {
+            selected.push(RetainedTile {
+                id: tile.id,
+                contours: Arc::clone(&tile.contours),
+                rect: tile.rect,
+                last_used: tick,
+                clipped: None,
+            });
+        }
     }
+    coalesce_rects(&mut covered);
 
-    // Retain previously loaded tiles from OTHER zoom buckets (both coarser when
-    // zooming in and finer when zooming out) wherever target_bucket tiles have
-    // not yet replaced them.
-    let mut fallback: Vec<(i32, RetainedTile)> = Vec::new();
-    for (&(b, zb, _, _), tile) in pyr.tiles.iter_mut() {
+    // 2. Retain previously loaded tiles from OTHER zoom buckets only in the
+    //    uncovered portions of the viewport, ordered closest-LOD-first and
+    //    clipped to disjoint regions so coarser tiles never overlap finer tiles.
+    let mut fallback_keys: Vec<(i32, std::cmp::Reverse<i32>, i32, i32, (u8, i32, i32, i32))> =
+        Vec::new();
+    for (&key @ (b, zb, lat, lon), tile) in pyr.tiles.iter() {
         if b != body_key || zb == target_bucket {
             continue;
         }
-        let Some(tb) = tile.bounds else {
+        let Some(tr) = tile.rect else {
             continue;
         };
         if let Some(vis) = visible
-            && !bounds_intersect(tb, vis)
+            && !rect_intersects(tr, vis)
         {
             continue;
         }
-        // Drop old tile once a ready target-bucket tile already covers its bounds.
-        let covered_by_target = target_bounds.iter().any(|&new_b| bounds_contains(new_b, tb));
-        if covered_by_target {
+        let dist = (zb - target_bucket).abs();
+        fallback_keys.push((dist, std::cmp::Reverse(zb), lat, lon, key));
+    }
+    fallback_keys.sort_unstable();
+
+    let mut fallback_added = 0usize;
+    for (_, _, _, _, key) in fallback_keys {
+        if fallback_added >= 48 {
+            break;
+        }
+        let Some(tile) = pyr.tiles.get_mut(&key) else {
+            continue;
+        };
+        let Some(tr) = tile.rect else {
+            continue;
+        };
+        let mut regions = vec![tr];
+        for &cov in &covered {
+            regions = regions
+                .into_iter()
+                .flat_map(|r| subtract_rect(r, cov))
+                .collect();
+            if regions.is_empty() {
+                break;
+            }
+        }
+        if regions.is_empty() {
             continue;
         }
+        if let Some(vis) = visible
+            && !regions.iter().any(|&r| rect_intersects(r, vis))
+        {
+            continue;
+        }
+
         tile.last_used = tick;
-        let dist = (zb - target_bucket).abs();
-        fallback.push((dist, tile.clone()));
-    }
-    fallback.sort_by_key(|(dist, _)| *dist);
-    for (_, tile) in fallback.into_iter().take(48) {
-        selected.push(tile);
+        covered.push(tr);
+        coalesce_rects(&mut covered);
+
+        if tile.contours.is_empty() {
+            continue;
+        }
+        let clipped = if regions.len() == 1 && regions[0] == tr {
+            Arc::clone(&tile.contours)
+        } else if let Some((cached_regions, cached_arc)) = &tile.clipped
+            && *cached_regions == regions
+        {
+            Arc::clone(cached_arc)
+        } else {
+            let next = clip_contours_to_rects(&tile.contours, tr, &regions);
+            tile.clipped = Some((regions, Arc::clone(&next)));
+            next
+        };
+        if !clipped.is_empty() {
+            selected.push(RetainedTile {
+                id: tile.id,
+                contours: clipped,
+                rect: tile.rect,
+                last_used: tick,
+                clipped: None,
+            });
+            fallback_added += 1;
+        }
     }
 
     // LRU cap so memory stays bounded while keeping active regions warm.
-    while pyr.tiles.len() > 256 {
+    while pyr.tiles.len() > 384 {
         let oldest = pyr
             .tiles
             .iter()
@@ -549,73 +950,185 @@ pub fn paint(
             // Multi-tier Earth contour pyramid:
             //   Global (> 10°) -> Regional 400 m (-1, 4.2°..10°) -> SRTM 200 m (0, 2.4°..4.2°)
             //   -> SRTM/3DEP 100 m..0.5 m (1..=10, <= 2.4°).
-            // Previously loaded coarser/finer buckets stay visible until replaced!
-            // Pre-warm the Follow Events landing region during transit so crisp
-            // high-resolution SRTM tiles are already resident on arrival.
-            let follow_landing = model.event_follow.local_landing(time).map(|(dest, zoom)| {
-                let arrival_zoom = local_terrain_scene::local_render_zoom(zoom).max(1.0);
-                let step = super::srtm_focus_cache::half_extent_for_zoom(arrival_zoom) * 0.45;
+            // Tier & ring radius follow the actual tilted viewport extent with
+            // hysteresis, and retained fallback tiles are clipped to disjoint
+            // uncovered regions so no two LODs ever double-draw.
+            let follow_flight = model.event_follow.landing(time);
+            let landing_tier = follow_flight.and_then(|l| {
+                let landing_half_deg = ((l.range_m * 19.0_f64.to_radians().tan()) / radius_m)
+                    .min(std::f64::consts::FRAC_PI_2)
+                    .to_degrees() as f32;
+                let landing_eff_half = oblique_half_extent_deg(
+                    landing_half_deg,
+                    l.tilt_rad,
+                    proj.aspect as f32,
+                    l.center.lat,
+                    l.center.lon,
+                    None,
+                );
+                select_earth_contour_tier(landing_half_deg, l.local_zoom, landing_eff_half, None)
+            });
+            let follow_landing = follow_flight.zip(landing_tier).map(|(l, tier)| {
+                let step = earth_bucket_step_deg(tier.target_bucket);
                 contour_asset::LandingRegion {
                     tile: super::srtm_focus_cache::TileKey {
-                        zoom_bucket: super::srtm_focus_cache::zoom_bucket_for_zoom(arrival_zoom),
-                        lat_bucket: (dest.lat / step).round() as i32,
-                        lon_bucket: (dest.lon / step).round() as i32,
+                        zoom_bucket: tier.target_bucket.max(0),
+                        lat_bucket: (l.center.lat / step).round() as i32,
+                        lon_bucket: (l.center.lon / step).round() as i32,
                     },
-                    radius: 3,
+                    radius: tier.load_radius,
                 }
             });
-            let mut local_srtm_tiles: Vec<RetainedTile> = Vec::new();
-            if let Some((source_zoom, target_bucket)) =
-                earth_contour_tier(half_deg, model.globe_view.local_zoom)
-            {
-                let center = proj.target_geo.to_f32();
-                let load_radius = if target_bucket == REGIONAL_BUCKET { 4 } else { 3 };
-                let load = contour_asset::load_srtm_lod_region(
-                    selected_root,
-                    follow_landing,
-                    center,
-                    source_zoom,
-                    source_zoom,
-                    load_radius,
-                    painter.ctx().clone(),
-                );
-                let iter = load
-                    .tiles
-                    .iter()
-                    .chain(load.detail.iter().flat_map(|d| d.tiles.iter()))
-                    .map(|t| {
-                        let mut id = t.id;
-                        if target_bucket == REGIONAL_BUCKET && id.zoom_bucket == 0 {
-                            id.zoom_bucket = REGIONAL_BUCKET;
-                        }
-                        (
-                            id,
-                            Arc::clone(&t.contours),
-                            t.bounds.map(|b| [b.min[0], b.min[1], b.max[0], b.max[1]]),
-                        )
-                    });
-                local_srtm_tiles =
-                    retain_and_select_tiles(ActiveBody::Earth, target_bucket, vis_f32_early, iter);
-            } else if let Some(landing) = follow_landing {
-                // Even while cruising at planetary altitude between distant events,
-                // keep the destination SRTM region warming in the background.
-                let (dest, zoom) = model.event_follow.local_landing(time).unwrap();
-                let arrival_zoom = local_terrain_scene::local_render_zoom(zoom).max(1.0);
-                let _ = contour_asset::load_srtm_lod_region(
-                    selected_root,
-                    Some(landing),
-                    dest,
-                    arrival_zoom,
-                    arrival_zoom,
-                    2,
-                    painter.ctx().clone(),
-                );
-            }
 
-            // Draw global topo only at planetary scale (> 10°) or as a temporary
+            let prev_tier = contour_pyramid()
+                .lock()
+                .ok()
+                .and_then(|p| p.last_earth_tier);
+            let vis_rect = vis_f32_early.map(rect_from_f32);
+            let mut local_srtm_tiles: Vec<RetainedTile> = Vec::new();
+
+            let selected_tier = if let Some(l) = follow_flight
+                && l.departing
+            {
+                // Climbing away from the previous stop on a long hop: keep
+                // rendering already-retained tiles while immediately pre-warming
+                // the upcoming destination instead of churning intermediate tiers.
+                if let (Some(landing), Some(l_tier)) = (follow_landing, landing_tier) {
+                    let _ = contour_asset::load_srtm_lod_region(
+                        selected_root,
+                        Some(landing),
+                        l.center,
+                        l_tier.source_zoom,
+                        l.local_zoom,
+                        l_tier.load_radius,
+                        painter.ctx().clone(),
+                    );
+                }
+                if half_deg <= 10.4 {
+                    let display_bucket = prev_tier.map_or(0, |t| t.target_bucket);
+                    local_srtm_tiles = retain_and_select_tiles_rects(
+                        ActiveBody::Earth,
+                        display_bucket,
+                        vis_rect,
+                        std::iter::empty(),
+                    );
+                    prev_tier.or(Some(EarthTierSelection {
+                        source_zoom: 0.5,
+                        target_bucket: REGIONAL_BUCKET,
+                        load_radius: 4,
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                // During the final local approach of a Follow Events flight,
+                // lock directly to the arrival tier so we never pollute the
+                // pyramid with transient intermediate buckets along the dive.
+                let (tier, view_zoom) = if let (Some(l), Some(l_tier)) =
+                    (follow_flight, landing_tier)
+                    && half_deg <= 2.4
+                {
+                    (Some(l_tier), l.local_zoom)
+                } else {
+                    let eff_half = oblique_half_extent_deg(
+                        half_deg,
+                        proj.tilt,
+                        proj.aspect as f32,
+                        proj.target_geo.lat as f32,
+                        proj.target_geo.lon as f32,
+                        vis_f32_early,
+                    );
+                    (
+                        select_earth_contour_tier(
+                            half_deg,
+                            model.globe_view.local_zoom,
+                            eff_half,
+                            prev_tier,
+                        ),
+                        model.globe_view.local_zoom,
+                    )
+                };
+                if let Ok(mut p) = contour_pyramid().lock() {
+                    p.last_earth_tier = tier;
+                }
+                if let Some(tier) = tier {
+                    let center = proj.target_geo.to_f32();
+                    let load = contour_asset::load_srtm_lod_region(
+                        selected_root,
+                        follow_landing,
+                        center,
+                        tier.source_zoom,
+                        view_zoom,
+                        tier.load_radius,
+                        painter.ctx().clone(),
+                    );
+                    let effective_target_bucket = if tier.target_bucket == REGIONAL_BUCKET {
+                        REGIONAL_BUCKET
+                    } else if load.detail.as_ref().is_some_and(|d| !d.tiles.is_empty()) {
+                        tier.target_bucket
+                    } else {
+                        super::srtm_focus_cache::zoom_bucket_for_zoom(load.source_zoom)
+                    };
+                    let base_iter = load
+                        .tiles
+                        .iter()
+                        .filter(|t| {
+                            !t.contours.is_empty()
+                                || load
+                                    .ready_buckets
+                                    .contains(&(t.id.lat_bucket, t.id.lon_bucket))
+                        })
+                        .map(|t| {
+                            let mut id = t.id;
+                            if tier.target_bucket == REGIONAL_BUCKET && id.zoom_bucket == 0 {
+                                id.zoom_bucket = REGIONAL_BUCKET;
+                            }
+                            (
+                                id,
+                                Arc::clone(&t.contours),
+                                Some(tile_core_rect(ActiveBody::Earth, id)),
+                            )
+                        });
+                    let detail_iter = load
+                        .detail
+                        .iter()
+                        .flat_map(|d| d.tiles.iter())
+                        .filter(|t| !t.contours.is_empty())
+                        .map(|t| {
+                            (
+                                t.id,
+                                Arc::clone(&t.contours),
+                                Some(tile_core_rect(ActiveBody::Earth, t.id)),
+                            )
+                        });
+                    local_srtm_tiles = retain_and_select_tiles_rects(
+                        ActiveBody::Earth,
+                        effective_target_bucket,
+                        vis_rect,
+                        base_iter.chain(detail_iter),
+                    );
+                } else if let (Some(landing), Some((l, l_tier))) =
+                    (follow_landing, follow_flight.zip(landing_tier))
+                {
+                    // Even while cruising at planetary altitude between distant events,
+                    // keep the destination SRTM region warming at its exact arrival tier.
+                    let _ = contour_asset::load_srtm_lod_region(
+                        selected_root,
+                        Some(landing),
+                        l.center,
+                        l_tier.source_zoom,
+                        l.local_zoom,
+                        l_tier.load_radius,
+                        painter.ctx().clone(),
+                    );
+                }
+                tier
+            };
+
+            // Draw global topo only at planetary scale or as a temporary
             // fallback before regional/local SRTM tiles arrive — never overlap
             // coarse low-res global polygons on top of loaded SRTM contours.
-            let need_global_topo = half_deg > 10.0 || local_srtm_tiles.is_empty();
+            let need_global_topo = selected_tier.is_none() || local_srtm_tiles.is_empty();
             if need_global_topo
                 && let Some(topo) = contour_asset::load_global_topo(
                     selected_root,
@@ -698,7 +1211,8 @@ pub fn paint(
             | ((u32::from_le_bytes(minor_col.to_array()) as u64) << 32);
         let center = proj.target_geo.to_f32();
         let render_zoom = local_terrain_scene::local_render_zoom(model.globe_view.local_zoom);
-        let target_bucket = super::srtm_focus_cache::zoom_bucket_for_zoom(render_zoom);
+        let target_bucket =
+            super::srtm_focus_cache::zoom::lunar_spec_for_zoom(render_zoom).zoom_bucket;
         let load = match model.active_body {
             ActiveBody::Moon => contour_asset::load_lunar_region_for_view(
                 selected_root,
@@ -1525,14 +2039,15 @@ fn contour_elevation_near_target(
         target.lon + margin_deg,
         target.lat + margin_deg,
     ];
+    let query_rect = rect_from_f32(query);
     let mut best_bucket = i32::MIN;
     let mut max_elev: Option<f32> = None;
     for (&(b, zb, _, _), tile) in &pyr.tiles {
         if b != body_key || zb < best_bucket {
             continue;
         }
-        if let Some(tb) = tile.bounds
-            && !bounds_intersect(tb, query)
+        if let Some(tr) = tile.rect
+            && !rect_intersects(tr, query_rect)
         {
             continue;
         }
@@ -1683,8 +2198,14 @@ mod tests {
         assert!(include_global_bathy(-200.0, 3));
     }
 
+    fn pyramid_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn contour_pyramid_retains_loaded_tiles_across_zoom_in_and_out_until_replaced() {
+        let _guard = pyramid_test_lock();
         clear_retained_contours();
         let make_contour = |lon0: f32, lat0: f32, lon1: f32, lat1: f32| {
             Arc::new(vec![ContourPath {
@@ -1805,5 +2326,212 @@ mod tests {
             "expected elevated beam strike above sea level: peak={peak:?} sea={sea:?}"
         );
         assert!((peak.x - sea.x).abs() < 1.0);
+    }
+
+    #[test]
+    fn coarse_tile_is_evicted_when_covered_by_grid_of_finer_tiles() {
+        let _guard = pyramid_test_lock();
+        clear_retained_contours();
+        let make_contour = |lon0: f32, lat0: f32, lon1: f32, lat1: f32| {
+            Arc::new(vec![ContourPath {
+                elevation_m: 200.0,
+                points: vec![
+                    GeoPoint { lat: lat0, lon: lon0 },
+                    GeoPoint { lat: lat1, lon: lon1 },
+                ],
+            }])
+        };
+        let vis = [35.0, 31.0, 36.0, 32.0];
+
+        // Seed one coarse bucket-1 tile covering [35, 31, 36, 32].
+        let coarse_id = LocalTileId { zoom_bucket: 1, lat_bucket: 31, lon_bucket: 35 };
+        let _ = retain_and_select_tiles(
+            ActiveBody::Earth,
+            1,
+            Some(vis),
+            std::iter::once((coarse_id, make_contour(35.1, 31.5, 35.9, 31.5), Some(vis))),
+        );
+
+        // Zoom IN to bucket 4 and cover the coarse footprint with a 2x2 mosaic of finer tiles.
+        let quadrants = [
+            (0, 0, [35.0, 31.0, 35.5, 31.5]),
+            (0, 1, [35.5, 31.0, 36.0, 31.5]),
+            (1, 0, [35.0, 31.5, 35.5, 32.0]),
+            (1, 1, [35.5, 31.5, 36.0, 32.0]),
+        ];
+        let fine_tiles: Vec<_> = quadrants
+            .iter()
+            .map(|&(dlat, dlon, b)| {
+                let id = LocalTileId {
+                    zoom_bucket: 4,
+                    lat_bucket: 100 + dlat,
+                    lon_bucket: 100 + dlon,
+                };
+                let mid_lat = (b[1] + b[3]) * 0.5;
+                (id, make_contour(b[0] + 0.05, mid_lat, b[2] - 0.05, mid_lat), Some(b))
+            })
+            .collect();
+
+        let selected = retain_and_select_tiles(ActiveBody::Earth, 4, Some(vis), fine_tiles.into_iter());
+        assert_eq!(selected.len(), 4);
+        assert!(
+            selected.iter().all(|t| t.id.zoom_bucket == 4),
+            "coarse tile fully covered by finer mosaic must be completely evicted"
+        );
+    }
+
+    #[test]
+    fn partially_covered_coarse_tile_is_clipped_disjointly_and_cached() {
+        let _guard = pyramid_test_lock();
+        clear_retained_contours();
+        let make_contour = |lon0: f32, lat0: f32, lon1: f32, lat1: f32| {
+            Arc::new(vec![ContourPath {
+                elevation_m: 300.0,
+                points: vec![
+                    GeoPoint { lat: lat0, lon: lon0 },
+                    GeoPoint { lat: lat1, lon: lon1 },
+                ],
+            }])
+        };
+        let vis = [35.0, 31.0, 36.0, 32.0];
+        let coarse_id = LocalTileId { zoom_bucket: 1, lat_bucket: 31, lon_bucket: 35 };
+        let _ = retain_and_select_tiles(
+            ActiveBody::Earth,
+            1,
+            Some(vis),
+            std::iter::once((coarse_id, make_contour(35.1, 31.5, 35.9, 31.5), Some(vis))),
+        );
+
+        // Cover only the western half [35.0, 31.0, 35.5, 32.0] with a fine bucket-4 tile.
+        let fine_id = LocalTileId { zoom_bucket: 4, lat_bucket: 100, lon_bucket: 100 };
+        let west = [35.0, 31.0, 35.5, 32.0];
+        let first = retain_and_select_tiles(
+            ActiveBody::Earth,
+            4,
+            Some(vis),
+            std::iter::once((fine_id, make_contour(35.1, 31.5, 35.4, 31.5), Some(west))),
+        );
+        let coarse_clipped = first
+            .iter()
+            .find(|t| t.id == coarse_id)
+            .expect("uncovered eastern half of coarse tile should remain visible");
+        assert!(!coarse_clipped.contours.is_empty());
+        for c in coarse_clipped.contours.iter() {
+            for p in &c.points {
+                assert!(
+                    p.lon >= 35.5 - 1e-4,
+                    "coarse fallback contour must be clipped outside fine tile, got lon={}",
+                    p.lon
+                );
+            }
+        }
+
+        // Calling again with unchanged coverage must reuse the cached clipped Arc.
+        let second = retain_and_select_tiles(ActiveBody::Earth, 4, Some(vis), std::iter::empty());
+        let coarse_again = second
+            .iter()
+            .find(|t| t.id == coarse_id)
+            .expect("cached coarse fallback still visible");
+        assert!(
+            Arc::ptr_eq(&coarse_clipped.contours, &coarse_again.contours),
+            "unchanged clipped fallback must keep identical Arc pointer for RtcBatchCache stability"
+        );
+    }
+
+    #[test]
+    fn empty_ready_target_tile_covers_and_evicts_coarse_fallback() {
+        let _guard = pyramid_test_lock();
+        clear_retained_contours();
+        let vis = [35.0, 31.0, 35.5, 31.5];
+        let coarse_id = LocalTileId { zoom_bucket: 1, lat_bucket: 31, lon_bucket: 35 };
+        let coarse_line = Arc::new(vec![ContourPath {
+            elevation_m: 100.0,
+            points: vec![
+                GeoPoint { lat: 31.25, lon: 35.1 },
+                GeoPoint { lat: 31.25, lon: 35.4 },
+            ],
+        }]);
+        let _ = retain_and_select_tiles(
+            ActiveBody::Earth,
+            1,
+            Some(vis),
+            std::iter::once((coarse_id, coarse_line, Some(vis))),
+        );
+
+        // An empty decoded target tile (e.g., water/flat basin) replaces the coarse tile.
+        let empty_id = LocalTileId { zoom_bucket: 4, lat_bucket: 120, lon_bucket: 140 };
+        let selected = retain_and_select_tiles(
+            ActiveBody::Earth,
+            4,
+            Some(vis),
+            std::iter::once((empty_id, Arc::new(Vec::new()), Some(vis))),
+        );
+        assert!(
+            selected.is_empty(),
+            "empty ready target tile should evict coarse fallback without emitting an empty batch"
+        );
+    }
+
+    #[test]
+    fn oblique_tier_selection_covers_tilted_viewport_and_resists_dwell_wave() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let mut view = crate::model::GlobeViewState::from_focus(GeoPoint {
+            lat: 31.65,
+            lon: 35.23,
+        });
+        view.range_m = 72_000.0;
+        view.tilt = 0.78;
+        view.sync_legacy_from_unified();
+
+        let proj = MapProjection::from_view(&view, ActiveBody::Earth, rect, 1.0);
+        let half_deg = proj.visible_half_extent_deg();
+        let vis = proj
+            .visible_bounds()
+            .map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32]);
+        let eff_half = oblique_half_extent_deg(
+            half_deg,
+            proj.tilt,
+            proj.aspect as f32,
+            proj.target_geo.lat as f32,
+            proj.target_geo.lon as f32,
+            vis,
+        );
+        let arrival = select_earth_contour_tier(half_deg, view.local_zoom, eff_half, None)
+            .expect("local SRTM tier");
+        let coverage = arrival.load_radius as f32 * earth_bucket_step_deg(arrival.target_bucket);
+        assert!(
+            coverage + 1e-4 >= eff_half,
+            "selected tier {:?} coverage {coverage} must cover oblique extent {eff_half}",
+            arrival
+        );
+
+        // Simulate Follow Events dwell altitude wave (±30% around landing range) and
+        // verify hysteresis keeps target_bucket stable instead of thrashing.
+        let mut prev = Some(arrival);
+        for &scale in &[0.82_f64, 0.75, 0.95, 1.15, 1.30, 1.10, 0.90] {
+            view.range_m = 72_000.0 * scale;
+            view.sync_legacy_from_unified();
+            let p = MapProjection::from_view(&view, ActiveBody::Earth, rect, 1.0);
+            let hd = p.visible_half_extent_deg();
+            let vb = p
+                .visible_bounds()
+                .map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32]);
+            let eh = oblique_half_extent_deg(
+                hd,
+                p.tilt,
+                p.aspect as f32,
+                p.target_geo.lat as f32,
+                p.target_geo.lon as f32,
+                vb,
+            );
+            let next = select_earth_contour_tier(hd, view.local_zoom, eh, prev)
+                .expect("dwell stays in local SRTM tier");
+            assert_eq!(
+                next.target_bucket, arrival.target_bucket,
+                "dwell altitude wave at scale={scale} should not thrash bucket ({:?} -> {:?})",
+                arrival, next
+            );
+            prev = Some(next);
+        }
     }
 }

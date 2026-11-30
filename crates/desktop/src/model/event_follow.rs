@@ -62,6 +62,16 @@ struct Flight {
     directive: StopDirective,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FollowLanding {
+    pub center: GeoPoint,
+    pub range_m: f64,
+    pub tilt_rad: f32,
+    pub local_zoom: f32,
+    /// True during the initial climb-out leg of a long hop (departing the previous stop).
+    pub departing: bool,
+}
+
 impl EventFollow {
     pub fn with_dwell_seconds(seconds: u32) -> Self {
         Self {
@@ -96,12 +106,22 @@ impl EventFollow {
     /// Committed destination `(center, equivalent_local_zoom)` while in transit
     /// so terrain/contour caches can pre-warm the arrival region ahead of landing.
     pub(crate) fn local_landing(&self, now: f64) -> Option<(GeoPoint, f32)> {
+        self.landing(now).map(|l| (l.center, l.local_zoom))
+    }
+
+    /// Full committed landing pose and transit phase while in flight.
+    pub(crate) fn landing(&self, now: f64) -> Option<FollowLanding> {
         let flight = self.flight.as_ref()?;
         (self.enabled && now < flight.started + flight.duration).then(|| {
-            (
-                flight.orbit_center,
-                local_zoom_for_range(flight.end[2].exp()),
-            )
+            let range_m = flight.end[2].exp();
+            let elapsed = (now - flight.started).max(0.0);
+            FollowLanding {
+                center: flight.orbit_center,
+                range_m,
+                tilt_rad: flight.end[4] as f32,
+                local_zoom: local_zoom_for_range(range_m),
+                departing: flight.zoom_out && elapsed < flight.duration * 0.32,
+            }
         })
     }
 

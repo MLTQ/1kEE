@@ -51,6 +51,33 @@ fn local_landing_tracks_the_committed_flight_until_arrival() {
 }
 
 #[test]
+fn landing_reports_departing_then_approaching_then_none_on_long_hop() {
+    let mut view = GlobeViewState::from_focus(GeoPoint { lat: 50.0, lon: 8.0 });
+    let mut follow = EventFollow::default();
+    let story = event("dest", 31.65, 35.23, 1);
+    follow.enable(std::slice::from_ref(&story));
+    follow.tick(&mut view, 0.0);
+
+    let duration = follow.flight.as_ref().unwrap().duration;
+    let climb = follow
+        .landing(duration * 0.15)
+        .expect("in-flight landing during climb-out");
+    assert!(climb.departing, "early leg of long hop must report departing=true");
+    assert_eq!(climb.center, story.location);
+
+    let dive = follow
+        .landing(duration * 0.70)
+        .expect("in-flight landing during approach dive");
+    assert!(!dive.departing, "descent leg must report departing=false");
+    assert!(
+        (MIN_LANDING_RANGE_M..=MAX_LANDING_RANGE_M).contains(&dive.range_m),
+        "landing range {} m out of bounds",
+        dive.range_m
+    );
+    assert!(follow.landing(duration).is_none());
+}
+
+#[test]
 fn regional_cards_fade_only_after_arrival_and_disappear_during_wide_travel() {
     for local in [false, true] {
         let mut view = GlobeViewState::from_focus(GeoPoint { lat: 0.0, lon: 0.0 });
