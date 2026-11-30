@@ -2,6 +2,7 @@ pub(crate) mod waveform;
 pub(crate) mod day;
 pub(crate) mod live;
 mod locate;
+pub(crate) mod recap;
 mod source;
 
 use crate::model::GeoPoint;
@@ -34,7 +35,7 @@ pub(crate) enum Phase {
     Other,
 }
 
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Pick {
     pub phase: String,
     pub time_ms: i64,

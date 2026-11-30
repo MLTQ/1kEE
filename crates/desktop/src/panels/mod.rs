@@ -29,3 +29,12 @@ pub use replay_controls::render_replay_controls;
 pub use settings::render_settings;
 pub use stellar_observatory::render_stellar_observatory;
 pub use world_map::render_world_map;
+
+#[cfg(test)]
+pub(crate) fn draw_follow_recap_test(
+    painter: &egui::Painter,
+    viewport: egui::Rect,
+    recap: &crate::model::follow_recap::RegionalRecap,
+) {
+    follow_recap::draw(painter, viewport, recap, false);
+}

@@ -18,6 +18,7 @@ mod geography;
 mod markers;
 mod live_stations;
 mod projection;
+mod recap_seismic;
 mod seismic;
 mod station_day;
 mod station_replay;
@@ -36,6 +37,7 @@ pub(crate) fn draw_seismic_and_stations_unified(
     live_stations::draw(painter, rect, &layout, model, false);
     seismic::draw(painter, rect, &layout, model, false);
     station_day::draw(painter, rect, &layout, model, false);
+    recap_seismic::draw(painter, rect, &layout, model, false);
 }
 
 pub(crate) fn draw_stellar_unified(painter: &egui::Painter, rect: egui::Rect, model: &AppModel) {
@@ -421,6 +423,7 @@ pub(super) fn paint_with_layout(
     live_stations::draw(painter, rect, &layout, model, stereo);
     seismic::draw(painter, rect, &layout, model, stereo);
     station_day::draw(painter, rect, &layout, model, stereo);
+    recap_seismic::draw(painter, rect, &layout, model, stereo);
 
     let selected_event_id = model.selected_event_id.as_deref();
     let selected_camera_id = model.selected_camera_id.as_deref();

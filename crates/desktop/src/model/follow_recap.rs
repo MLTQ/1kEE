@@ -20,18 +20,37 @@ pub struct RegionalRecap {
     pub region: RecapRegion,
     pub replay: ReplayState,
     pub started: f64,
+    pub(crate) seismic: Option<crate::station_replay::recap::RecapSeismic>,
     saved_view: GlobeViewState,
     pending: Option<Receiver<History>>,
     play_started: Option<f64>,
+    seed_inventory: Option<crate::station_replay::day::Inventory>,
+    live_load_seismic: bool,
 }
 
 impl RegionalRecap {
-    fn new(region: RecapRegion, now: f64, unix: i64, view: GlobeViewState) -> Self {
+    fn new(
+        region: RecapRegion,
+        now: f64,
+        unix: i64,
+        view: GlobeViewState,
+        live_quakes: History,
+        live_inventory: Option<&crate::station_replay::day::Inventory>,
+    ) -> Self {
         let mut recap = Self::with_events(region, now, unix, view, Vec::new());
+        recap.live_load_seismic = true;
+        recap.seed_inventory = live_inventory
+            .filter(|inv| !inv.is_empty())
+            .map(|inv| {
+                inv.iter()
+                    .map(|(id, sta)| (id.clone(), sta.clone_epochs()))
+                    .collect()
+            });
         let (tx, rx) = mpsc::channel();
         recap.pending = Some(rx);
         std::thread::spawn(move || {
-            let events = crate::event_store::load_events_in_range(unix - DAY, unix);
+            let mut events = crate::event_store::load_events_in_range(unix - DAY, unix);
+            merge_live_quakes(&mut events, live_quakes);
             let _ = tx.send(events);
             crate::app::request_repaint();
         });
@@ -49,9 +68,12 @@ impl RegionalRecap {
             region,
             replay: ReplayState::new_paused(Vec::new(), unix - DAY, unix, RECAP_SECONDS),
             started: now,
+            seismic: None,
             saved_view: view,
             pending: None,
             play_started: None,
+            seed_inventory: None,
+            live_load_seismic: false,
         };
         recap.set_events(events);
         recap
@@ -65,6 +87,35 @@ impl RegionalRecap {
         });
         events.sort_by_key(|(unix, _)| *unix);
         self.replay.events = events;
+        let seeds = crate::station_replay::recap::extract_quake_seeds(&self.replay.events);
+        if seeds.is_empty() {
+            self.seismic = None;
+        } else {
+            let seed_inv = self.seed_inventory.take();
+            self.seismic = Some(if self.live_load_seismic {
+                crate::station_replay::recap::RecapSeismic::start(
+                    self.replay.sim_from,
+                    self.replay.sim_to,
+                    self.replay.wall_duration,
+                    seeds,
+                    seed_inv.as_ref(),
+                )
+            } else {
+                crate::station_replay::recap::RecapSeismic::new_offline(
+                    self.replay.sim_from,
+                    self.replay.sim_to,
+                    self.replay.wall_duration,
+                    seeds,
+                    seed_inv.as_ref(),
+                )
+            });
+        }
+    }
+
+    pub(crate) fn tick_seismic(&mut self, ctx: &egui::Context) {
+        if let Some(seismic) = &mut self.seismic {
+            seismic.tick(self.replay.wall_elapsed(), Some(ctx));
+        }
     }
 
     pub fn loading(&self) -> bool {
@@ -135,6 +186,9 @@ impl RegionalRecap {
             let started = *self.play_started.get_or_insert(now);
             self.replay.advance_to(now - started);
         }
+        if let Some(seismic) = &mut self.seismic {
+            seismic.tick(self.replay.wall_elapsed(), None);
+        }
         // Give the final 23:59:59 and reports at the window endpoint a visible frame.
         self.play_started
             .is_some_and(|started| now - started >= RECAP_SECONDS + 0.5)
@@ -145,6 +199,58 @@ impl RegionalRecap {
             *view = self.saved_view;
         }
         view.stop_motion();
+    }
+}
+
+fn collect_live_quakes(
+    events: &[EventRecord],
+    region: RecapRegion,
+    from_unix: i64,
+    to_unix: i64,
+) -> History {
+    events
+        .iter()
+        .filter(|event| RecapRegion::at(event.location) == Some(region))
+        .filter(|event| {
+            crate::station_replay::recap::extract_usgs_id(event).is_some()
+                || event.id.starts_with(crate::open_events_stream::EMSC_EVENT_PREFIX)
+                || event.source.eq_ignore_ascii_case("USGS")
+                || event.source.eq_ignore_ascii_case("EMSC")
+        })
+        .filter_map(|event| {
+            let unix = event
+                .factal_brief
+                .as_ref()
+                .and_then(|b| b.occurred_at_raw.as_deref())
+                .and_then(crate::event_store::parse_iso_to_unix)
+                .or_else(|| crate::event_store::parse_iso_to_unix(&event.occurred_at))?;
+            (from_unix..=to_unix)
+                .contains(&unix)
+                .then(|| (unix, event.clone()))
+        })
+        .collect()
+}
+
+fn merge_live_quakes(stored: &mut History, live_quakes: History) {
+    for (unix, quake) in live_quakes {
+        let usgs_id = crate::station_replay::recap::extract_usgs_id(&quake);
+        let duplicate = stored.iter().any(|(existing_unix, existing)| {
+            if usgs_id.is_some()
+                && crate::station_replay::recap::extract_usgs_id(existing) == usgs_id
+            {
+                return true;
+            }
+            existing_unix.abs_diff(unix) <= 120
+                && super::haversine_km(existing.location, quake.location) <= 75.0
+                && !crate::station_replay::recap::extract_quake_seeds(&[(
+                    *existing_unix,
+                    existing.clone(),
+                )])
+                .is_empty()
+        });
+        if !duplicate {
+            stored.push((unix, quake));
+        }
     }
 }
 
@@ -294,11 +400,18 @@ impl AppModel {
                 let region = RecapRegion::ALL[chosen];
                 self.follow_recaps.next = (chosen + 1) % RecapRegion::ALL.len();
                 self.event_follow.release_camera();
+                let now_unix = crate::event_store::now_unix();
+                let live_quakes =
+                    collect_live_quakes(&self.events, region, now_unix - DAY, now_unix);
+                let live_inventory = (!self.seismic.live_stations.stations.is_empty())
+                    .then_some(&self.seismic.live_stations.stations);
                 self.follow_recaps.active = Some(RegionalRecap::new(
                     region,
                     now,
-                    crate::event_store::now_unix(),
+                    now_unix,
                     self.globe_view,
+                    live_quakes,
+                    live_inventory,
                 ));
                 self.follow_recaps
                     .active

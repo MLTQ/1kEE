@@ -369,6 +369,10 @@ impl GlobalWeather {
         }
     }
 
+    pub(crate) fn has_active_playback(&self) -> bool {
+        self.player.is_some()
+    }
+
     pub(super) fn draw_time(&self, painter: &egui::Painter, rect: egui::Rect) {
         let Some(player) = &self.player else { return };
         let text = player

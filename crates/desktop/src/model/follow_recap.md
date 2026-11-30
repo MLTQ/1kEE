@@ -28,3 +28,11 @@ The clock measures elapsed hours in the rolling window (00:00:00–23:59:59);
 the overlay also shows the actual UTC start/end so it cannot be read as UTC midnight.
 Atlas sunlight uses the UTC position of the same playhead, even in regions with
 no reports. After completion or cancellation, it uses the app clock again.
+
+When a continent's 24-hour recap contains one or more earthquakes (from stored
+USGS history or live USGS/EMSC feeds), `RegionalRecap` activates `RecapSeismic`:
+it seeds and loads the full EarthScope + ORFEUS seismic station inventory, fetches
+(or reads from SQLite cache) USGS QuakeML phase arrivals, replays P/S station
+activations across the globe in chronological wave order, and drives a nearest-to-
+epicenter seismograph readout (with lookahead prefetching and automatic fallback
+to the next nearest station when an archive has no vertical samples).

@@ -2,7 +2,7 @@
 mod archive;
 
 use super::{Pick, StationId, live::seedlink, source};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
@@ -45,7 +45,7 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
-    fn add(&mut self, samples: impl IntoIterator<Item = Sample>, from: i64, to: i64) {
+    pub(crate) fn add(&mut self, samples: impl IntoIterator<Item = Sample>, from: i64, to: i64) {
         for (ms, value) in samples {
             if !value.is_finite() || !(from..=to).contains(&ms) {
                 continue;
@@ -92,6 +92,7 @@ pub(crate) struct Seismogram {
     pub channel: String,
     pub channel_pinned: bool,
     pub status: String,
+    pub finished: bool,
     worker: Option<Worker>,
 }
 
@@ -104,7 +105,23 @@ impl Seismogram {
         self.channel_pinned = false;
         self.traces.clear();
         self.status.clear();
+        self.finished = false;
         self.open = true;
+    }
+
+    pub fn has_samples(&self) -> bool {
+        self.traces.values().any(|t| !t.bins.is_empty())
+    }
+
+    pub fn is_finished_empty(&self) -> bool {
+        self.finished && !self.has_samples()
+    }
+
+    pub fn active_trace(&self) -> Option<&Trace> {
+        self.traces
+            .get(&self.channel)
+            .filter(|t| !t.bins.is_empty())
+            .or_else(|| self.traces.values().find(|t| !t.bins.is_empty()))
     }
 
     pub fn arrival(&mut self, station: StationId, pick: Pick, event: String) {
@@ -158,19 +175,29 @@ impl Seismogram {
             });
         }
         let (from, to) = req.range(now);
-        let rx = &self.worker.as_ref().unwrap().rx;
-        while let Ok(update) = rx.try_recv() {
-            match update {
-                Update::Status(s) => self.status = s,
-                Update::Samples(block) => {
-                    let trace = self.traces.entry(block.channel.clone()).or_default();
-                    trace.rate = block.rate;
-                    trace.add(block.samples, from, to);
-                    if self.channel.is_empty() && !trace.bins.is_empty() {
-                        self.channel = block.channel;
+        let mut disconnected = false;
+        if let Some(worker) = &self.worker {
+            loop {
+                match worker.rx.try_recv() {
+                    Ok(Update::Status(s)) => self.status = s,
+                    Ok(Update::Samples(block)) => {
+                        let trace = self.traces.entry(block.channel.clone()).or_default();
+                        trace.rate = block.rate;
+                        trace.add(block.samples, from, to);
+                        if self.channel.is_empty() && !trace.bins.is_empty() {
+                            self.channel = block.channel;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
             }
+        }
+        if disconnected {
+            self.finished = true;
         }
         if !self.channel_pinned {
             let reference = req
@@ -304,8 +331,8 @@ fn load(req: &Request, stop: &AtomicBool, tx: &Sender<Update>, ctx: &egui::Conte
     }
     let result = archive::load(&req.station, from, to, |block| send(Update::Samples(block)));
     send(Update::Status(match result {
-        Ok(true) => "EarthScope waveform archive".into(),
-        Ok(false) => "No archived vertical samples for this station and time".into(),
+        Ok(Some(source)) => source.into(),
+        Ok(None) => "No archived vertical samples for this station and time".into(),
         Err(e) => e,
     }));
 }

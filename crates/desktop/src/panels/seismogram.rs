@@ -131,9 +131,22 @@ fn plot(ui: &mut egui::Ui, trace: &Trace, from: i64, to: i64, pick: Option<i64>)
         (ui.available_height() - 24.).clamp(115., 580.),
     );
     let (response, paint) = ui.allocate_painter(size, egui::Sense::hover());
-    let r = response.rect;
+    paint_trace(&paint, response.rect, trace, from, to, pick, "Arrival", None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_trace(
+    paint: &egui::Painter,
+    r: Rect,
+    trace: &Trace,
+    from: i64,
+    to: i64,
+    pick: Option<i64>,
+    pick_label: &str,
+    playhead: Option<i64>,
+) {
     let axes = Rect::from_min_max(r.min + vec2(62., 8.), r.max - vec2(4., 21.));
-    if axes.width() <= 1. {
+    if axes.width() <= 1. || axes.height() <= 1. || to <= from {
         return;
     }
     let span = trace.bins.range(from.div_euclid(50)..=to.div_euclid(50));
@@ -150,8 +163,9 @@ fn plot(ui: &mut egui::Ui, trace: &Trace, from: i64, to: i64, pick: Option<i64>)
     }
     let x = |t| axes.left() + ((t - from) as f64 / (to - from) as f64) as f32 * axes.width();
     let y = |v: f64| axes.bottom() - ((v - lo) / (hi - lo)) as f32 * axes.height();
-    let ink = ui.visuals().text_color();
-    let grid = Stroke::new(1_f32, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    let visuals = &paint.ctx().style().visuals;
+    let ink = visuals.text_color();
+    let grid = Stroke::new(1_f32, visuals.widgets.noninteractive.bg_stroke.color);
     let font = FontId::monospace(10.);
     for val in [lo, (lo + hi) * 0.5, hi] {
         let yy = y(val);
@@ -177,11 +191,19 @@ fn plot(ui: &mut egui::Ui, trace: &Trace, from: i64, to: i64, pick: Option<i64>)
             ink,
         );
     }
-    let line = Stroke::new(1.25_f32, Color32::from_rgb(91, 216, 206));
     let inside = paint.with_clip_rect(axes);
+    if let Some(t) = playhead.filter(|&t| (from..=to).contains(&t)) {
+        let xx = x(t);
+        inside.rect_filled(
+            Rect::from_min_max(axes.left_top(), pos2(xx, axes.bottom())),
+            0.0,
+            Color32::from_rgba_unmultiplied(91, 216, 206, 18),
+        );
+    }
+    let line = Stroke::new(1.25_f32, Color32::from_rgb(91, 216, 206));
     let mut points: Vec<Pos2> = Vec::new();
     let mut last = None;
-    let gap = 125_f64.max(2500. / trace.rate) as i64;
+    let gap = 125_f64.max(2500. / trace.rate.max(0.1)) as i64;
     for (_, &(a, b)) in span {
         let (first, second) = if a.0 <= b.0 { (a, b) } else { (b, a) };
         if last.is_some_and(|t| first.0 - t > gap) && !points.is_empty() {
@@ -196,7 +218,7 @@ fn plot(ui: &mut egui::Ui, trace: &Trace, from: i64, to: i64, pick: Option<i64>)
     if !points.is_empty() {
         inside.add(egui::Shape::line(points, line));
     }
-    if let Some(t) = pick {
+    if let Some(t) = pick.filter(|&t| (from..=to).contains(&t)) {
         let xx = x(t);
         inside.line_segment(
             [pos2(xx, axes.top()), pos2(xx, axes.bottom())],
@@ -205,9 +227,16 @@ fn plot(ui: &mut egui::Ui, trace: &Trace, from: i64, to: i64, pick: Option<i64>)
         inside.text(
             pos2(xx + 3., axes.top()),
             Align2::LEFT_TOP,
-            "Arrival",
+            pick_label,
             font,
             Color32::GOLD,
+        );
+    }
+    if let Some(t) = playhead.filter(|&t| (from..=to).contains(&t)) {
+        let xx = x(t);
+        inside.line_segment(
+            [pos2(xx, axes.top()), pos2(xx, axes.bottom())],
+            Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 215)),
         );
     }
 }

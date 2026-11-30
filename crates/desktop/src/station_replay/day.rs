@@ -1,4 +1,4 @@
-mod cache;
+pub(super) mod cache;
 mod load;
 pub(super) use load::{load_inventory, load_picks};
 
@@ -14,10 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) const DAY: i64 = 86_400;
 const BINS: usize = 288;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Epoch {
     pub point: GeoPoint,
-    start_ms: i64,
-    end_ms: i64,
+    pub(crate) start_ms: i64,
+    pub(crate) end_ms: i64,
 }
 
 pub(crate) struct Arrival {
@@ -27,7 +28,7 @@ pub(crate) struct Arrival {
 
 #[derive(Default)]
 pub(crate) struct DayStation {
-    epochs: Vec<Epoch>,
+    pub(crate) epochs: Vec<Epoch>,
     arrivals: Vec<Arrival>,
 }
 
@@ -39,6 +40,17 @@ impl DayStation {
             .map(|epoch| epoch.point)
     }
 
+    pub fn any_location(&self) -> Option<GeoPoint> {
+        self.epochs.first().map(|epoch| epoch.point)
+    }
+
+    pub fn clone_epochs(&self) -> Self {
+        Self {
+            epochs: self.epochs.clone(),
+            arrivals: Vec::new(),
+        }
+    }
+
     pub fn last_arrival(&self, time_ms: i64) -> Option<&Arrival> {
         let end = self
             .arrivals
@@ -47,7 +59,7 @@ impl DayStation {
     }
 }
 
-pub(super) type Inventory = BTreeMap<StationId, DayStation>;
+pub(crate) type Inventory = BTreeMap<StationId, DayStation>;
 
 pub(super) enum Update {
     Inventory(Inventory),

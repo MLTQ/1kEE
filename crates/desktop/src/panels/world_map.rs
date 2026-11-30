@@ -40,6 +40,8 @@ pub(crate) mod local_contour_pass;
 #[path = "world_map/globe_scene/mod.rs"]
 mod globe_scene;
 pub(crate) use globe_scene::{live_station_controls, seismic_controls};
+#[cfg(test)]
+pub(crate) use globe_scene::draw_seismic_and_stations_unified as draw_recap_seismic_test;
 pub(crate) mod global_loading;
 mod graticule;
 mod layer_import;
@@ -340,7 +342,12 @@ fn draw_event_follow_overlay(
     if let Some(recap) = &model.follow_recaps.active {
         super::event_chyron::clear(painter.ctx());
         super::event_chyron::draw_recap(painter, rect, &recap.replay);
-        super::follow_recap::draw(painter, rect, recap);
+        super::follow_recap::draw(
+            painter,
+            rect,
+            recap,
+            model.global_weather.has_active_playback(),
+        );
         return;
     }
     let chyron = super::event_chyron::draw(

@@ -296,7 +296,7 @@ pub(super) fn station_id(network: Option<&str>, station: Option<&str>) -> Option
     })
 }
 
-fn fetch_stations(
+pub(super) fn fetch_stations(
     client: &Client,
     service: &str,
     keys: &[StationId],

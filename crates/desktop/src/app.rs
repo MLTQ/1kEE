@@ -149,6 +149,9 @@ impl DashboardApp {
         crate::lidar_catalog::tick(ctx, &mut self.model);
         self.model.sync_ghostmaps_reports();
         self.model.tick_event_follow(ctx.input(|i| i.time));
+        if let Some(recap) = &mut self.model.follow_recaps.active {
+            recap.tick_seismic(ctx);
+        }
 
         // The Atlas UI follows the solar clock even when terrain uses studio light.
         let earth_atlas = self.model.map_theme == theme::MapTheme::Atlas

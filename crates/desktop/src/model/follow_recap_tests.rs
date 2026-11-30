@@ -459,3 +459,206 @@ fn recap_hides_live_sidebar_and_brief_without_changing_open_flags() {
         _ => false,
     }));
 }
+
+#[test]
+fn earthquake_recap_renders_stations_activations_and_nearest_seismograph_readout() {
+    use crate::station_replay::{
+        Pick, StationId,
+        day::{DayStation, Epoch, Inventory},
+        waveform::Trace,
+    };
+    use std::collections::BTreeMap;
+
+    let unix = 1_800_000_000_i64;
+    let quake_unix = unix - DAY + DAY / 4; // 15s into 60s playback
+    let quake_ms = quake_unix * 1000;
+    let epicenter = GeoPoint {
+        lat: 35.70,
+        lon: -117.60,
+    };
+    let quake_event = EventRecord {
+        id: "hist-usgs-ci9999".into(),
+        title: "M 5.2 - 10 km W of Ridgecrest, CA".into(),
+        summary: "Magnitude 5.2 earthquake at 8 km depth.".into(),
+        severity: EventSeverity::Elevated,
+        location_name: "Ridgecrest, CA".into(),
+        location: epicenter,
+        source: "History".into(),
+        occurred_at: "2026-11-30".into(),
+        factal_brief: Some(FactalBrief {
+            factal_id: "usgs-ci9999".into(),
+            severity_value: Some(2),
+            occurred_at_raw: None,
+            point_wkt: None,
+            vertical: Some("Earthquake".into()),
+            subvertical: None,
+            topics: vec!["Earthquake".into()],
+            content: None,
+            raw_json_pretty: String::new(),
+        }),
+    };
+
+    // 1. Non-earthquake recap does not activate seismic mode.
+    let mut model = model(false);
+    let quiet = RegionalRecap::with_events(
+        RecapRegion::NorthAmerica,
+        0.0,
+        unix,
+        model.globe_view,
+        vec![(quake_unix, event("quiet", epicenter))],
+    );
+    assert!(quiet.seismic.is_none());
+
+    // 2. Earthquake recap activates seismic mode, stations, activations, and nearest seismograph.
+    let mut recap = RegionalRecap::with_events(
+        RecapRegion::NorthAmerica,
+        0.0,
+        unix,
+        model.globe_view,
+        vec![(quake_unix, quake_event)],
+    );
+    let seismic = recap.seismic.as_mut().expect("seismic recap active");
+    let near_id = StationId {
+        network: "CI".into(),
+        code: "CLC".into(),
+    };
+    let far_id = StationId {
+        network: "IU".into(),
+        code: "ANMO".into(),
+    };
+    let mut inv = Inventory::new();
+    for (id, point) in [
+        (
+            near_id.clone(),
+            GeoPoint {
+                lat: 35.81,
+                lon: -117.59,
+            },
+        ),
+        (
+            far_id.clone(),
+            GeoPoint {
+                lat: 34.95,
+                lon: -106.46,
+            },
+        ),
+    ] {
+        let mut sta = DayStation::default();
+        sta.epochs.push(Epoch {
+            point,
+            start_ms: i64::MIN,
+            end_ms: i64::MAX,
+        });
+        inv.insert(id, sta);
+    }
+    let picks = BTreeMap::from([
+        (
+            near_id.clone(),
+            vec![Pick {
+                phase: "Pg".into(),
+                time_ms: quake_ms + 3_000,
+                used: true,
+            }],
+        ),
+        (
+            far_id.clone(),
+            vec![Pick {
+                phase: "P".into(),
+                time_ms: quake_ms + 135_000,
+                used: true,
+            }],
+        ),
+    ]);
+    seismic.inject_data(inv, "hist-usgs-ci9999", quake_ms, picks);
+
+    // Advance framing + reach the earthquake at 15.4s into playback.
+    recap.tick(&mut model.globe_view, FRAMING_SECONDS);
+    recap.tick(&mut model.globe_view, FRAMING_SECONDS + 15.4);
+
+    // Populate a synthetic vertical waveform trace on the selected nearest station.
+    let seismic = recap.seismic.as_mut().unwrap();
+    assert_eq!(seismic.active_nearest().unwrap().station, near_id);
+    let mut trace = Trace {
+        rate: 20.0,
+        ..Default::default()
+    };
+    let (from, to) = seismic
+        .seismogram
+        .request
+        .as_ref()
+        .unwrap()
+        .range(quake_ms);
+    trace.add(
+        [
+            (quake_ms + 2_900, -10.0),
+            (quake_ms + 3_000, 420.0),
+            (quake_ms + 3_200, -310.0),
+            (quake_ms + 4_000, 80.0),
+        ],
+        from,
+        to,
+    );
+    seismic.seismogram.channel = "00.BHZ".into();
+    seismic.seismogram.traces.insert("00.BHZ".into(), trace);
+    seismic.seismogram.status = "EarthScope waveform archive".into();
+
+    model.follow_recaps.active = Some(recap);
+
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        },
+        |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            crate::panels::world_map::draw_recap_seismic_test(&painter, rect, &model);
+            crate::panels::draw_follow_recap_test(
+                &painter,
+                rect,
+                model.follow_recaps.active.as_ref().unwrap(),
+            );
+        },
+    );
+
+    let texts: Vec<&str> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Nearest Seismograph")),
+        "missing Nearest Seismograph header in {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("CI.CLC") && t.contains("km from epicenter")),
+        "missing nearest station metadata in {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("2 stations") && t.contains("1 quake")),
+        "missing seismic summary line in {texts:?}"
+    );
+    assert!(
+        texts.contains(&"Arrival"),
+        "missing waveform Arrival marker in {texts:?}"
+    );
+    // Station mesh + activation circles were drawn.
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if !m.vertices.is_empty())),
+        "expected station inventory mesh"
+    );
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Circle(_))),
+        "expected activation / epicenter circles"
+    );
+}
