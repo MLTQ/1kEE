@@ -16,8 +16,22 @@ use crate::model::GeoPoint;
 use eframe::{egui_wgpu, wgpu};
 use glam::DVec3;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::util::DeviceExt;
+
+static GPU_RESIDENT_BATCHES: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+
+fn gpu_resident_batches() -> &'static Mutex<HashMap<u64, u64>> {
+    GPU_RESIDENT_BATCHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// True when the exact `(key, version)` vertex buffer is already resident on the GPU.
+pub(crate) fn is_batch_uploaded(key: u64, version: u64) -> bool {
+    gpu_resident_batches()
+        .lock()
+        .ok()
+        .is_some_and(|m| m.get(&key) == Some(&version))
+}
 
 /// One static RTC polyline segment (40 bytes, `VertexStepMode::Instance`).
 #[repr(C)]
@@ -258,6 +272,9 @@ impl UnifiedLineResources {
                     last_used_frame: self.frame_counter,
                 },
             );
+            if let Ok(mut resident) = gpu_resident_batches().lock() {
+                resident.insert(batch.key, batch.version);
+            }
             *upload_budget = upload_budget.saturating_sub(bytes);
             *uploaded_any = true;
             false
@@ -332,9 +349,23 @@ impl UnifiedLineResources {
         }
 
         // Evict only truly cold batches after touching all active batches.
-        if self.batches.len() > 768 {
-            let cutoff = self.frame_counter.saturating_sub(240);
-            self.batches.retain(|_, v| v.last_used_frame >= cutoff);
+        if self.batches.len() > 1536 {
+            let cutoff = self.frame_counter.saturating_sub(600);
+            let mut evicted = Vec::new();
+            self.batches.retain(|&k, v| {
+                let keep = v.last_used_frame >= cutoff;
+                if !keep {
+                    evicted.push(k);
+                }
+                keep
+            });
+            if !evicted.is_empty()
+                && let Ok(mut resident) = gpu_resident_batches().lock()
+            {
+                for k in evicted {
+                    resident.remove(&k);
+                }
+            }
         }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -371,7 +402,7 @@ impl UnifiedLineResources {
                 pass.draw(0..4, 0..*instance_count);
             }
         }
-        any_deferred
+        any_deferred || uploaded_any
     }
 }
 
