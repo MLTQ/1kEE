@@ -300,6 +300,28 @@ pub(super) fn paint_with_layout(
                 &model.gravity.map().id,
             );
         }
+        if model.sar.enabled {
+            super::sar_layer::draw_globe(
+                painter,
+                rect,
+                &layout,
+                &model.globe_view,
+                selected_root,
+                model.sar.kind,
+                model.sar.opacity,
+            );
+        }
+        if model.insar.enabled {
+            super::insar_layer::draw_globe(
+                painter,
+                rect,
+                &layout,
+                &model.globe_view,
+                selected_root,
+                model.insar.scale,
+                model.insar.opacity,
+            );
+        }
         model.global_weather.draw(painter.ctx(), rect.width().max(rect.height()) * ppp,
             || super::atlas_viewport::globe_visible(rect, &layout, &model.globe_view, ppp),
             |image| image.draw_globe(painter, &layout, &model.globe_view));

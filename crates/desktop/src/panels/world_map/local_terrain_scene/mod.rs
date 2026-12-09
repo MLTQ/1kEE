@@ -291,6 +291,32 @@ pub fn paint(painter: &egui::Painter, rect: egui::Rect, model: &AppModel, time: 
         );
     }
 
+    if model.sar.enabled && model.active_body == crate::model::ActiveBody::Earth {
+        super::sar_layer::draw_local(
+            painter,
+            &layout,
+            &model.globe_view,
+            model.selected_root.as_deref(),
+            model.sar.kind,
+            model.sar.opacity,
+            viewport_center,
+            visual_half_extent_for_zoom(model.globe_view.local_zoom),
+        );
+    }
+
+    if model.insar.enabled && model.active_body == crate::model::ActiveBody::Earth {
+        super::insar_layer::draw_local(
+            painter,
+            &layout,
+            &model.globe_view,
+            model.selected_root.as_deref(),
+            model.insar.scale,
+            model.insar.opacity,
+            viewport_center,
+            visual_half_extent_for_zoom(model.globe_view.local_zoom),
+        );
+    }
+
     if model.active_body == crate::model::ActiveBody::Earth {
         model.global_weather.draw(painter.ctx(), clip.width().max(clip.height()) * painter.ctx().pixels_per_point(),
             || super::atlas_viewport::local_visible(clip, &layout, &model.globe_view, viewport_center, half),

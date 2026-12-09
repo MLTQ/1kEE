@@ -99,6 +99,8 @@ pub(crate) fn map_controls(ui: &mut egui::Ui, model: &mut AppModel) {
     world_map::point_cloud_layer::controls(ui, model);
     world_map::swot_controls(ui, model);
     world_map::gravity_controls(ui, model);
+    world_map::sar_controls(ui, model);
+    world_map::insar_controls(ui, model);
     ui.checkbox(&mut model.show_graticule, "Graticule");
     ui.checkbox(&mut model.show_beam, "Beam");
     ui.add_space(4.0);

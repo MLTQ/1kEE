@@ -102,6 +102,9 @@ pub struct LayerControl {
     pub submarine_cables: Option<bool>,
     pub swot: Option<bool>,
     pub gravity: Option<bool>,
+    pub sar: Option<bool>,
+    pub sar_kind: Option<String>,
+    pub insar: Option<bool>,
     pub lidar: Option<bool>,
     /// `"studio"` or `"sun"`.
     pub atlas_light_mode: Option<String>,
@@ -304,6 +307,8 @@ pub struct LayersSnapshot {
     pub submarine_cables: bool,
     pub swot: bool,
     pub gravity: bool,
+    pub sar: bool,
+    pub insar: bool,
     pub lidar: bool,
 }
 
@@ -678,6 +683,8 @@ pub fn build_state_snapshot(model: &AppModel) -> StateSnapshot {
             submarine_cables: model.show_submarine_cables,
             swot: model.show_swot_gravity,
             gravity: model.gravity.enabled,
+            sar: model.sar.enabled,
+            insar: model.insar.enabled,
             lidar: model.lidar.enabled,
         },
         annotations: model
@@ -1094,6 +1101,11 @@ fn apply_layer_control(l: LayerControl, model: &mut AppModel) {
     if let Some(v) = l.submarine_cables { model.show_submarine_cables = v; }
     if let Some(v) = l.swot { model.show_swot_gravity = v; }
     if let Some(v) = l.gravity { model.gravity.enabled = v; }
+    if let Some(v) = l.sar { model.sar.enabled = v; }
+    if let Some(k) = l.sar_kind.as_deref().and_then(crate::model::sar::SarKind::from_id) {
+        model.sar.kind = k;
+    }
+    if let Some(v) = l.insar { model.insar.enabled = v; }
     if let Some(v) = l.lidar { model.lidar.enabled = v; }
     if let Some(mode) = l.atlas_light_mode.as_deref() {
         match mode.trim().to_ascii_lowercase().as_str() {

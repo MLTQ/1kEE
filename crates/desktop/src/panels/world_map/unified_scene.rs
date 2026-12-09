@@ -1789,6 +1789,24 @@ pub fn paint(
         if model.gravity.enabled {
             super::gravity_layer::draw_unified(painter, &proj, selected_root, &model.gravity.map().id);
         }
+        if model.sar.enabled {
+            super::sar_layer::draw_unified(
+                painter,
+                &proj,
+                selected_root,
+                model.sar.kind,
+                model.sar.opacity,
+            );
+        }
+        if model.insar.enabled {
+            super::insar_layer::draw_unified(
+                painter,
+                &proj,
+                selected_root,
+                model.insar.scale,
+                model.insar.opacity,
+            );
+        }
         let vis_f32 = proj
             .visible_bounds()
             .map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32]);

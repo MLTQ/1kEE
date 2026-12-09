@@ -11,6 +11,7 @@ mod flights;
 pub mod follow_recap;
 mod geo;
 pub mod gravity;
+pub mod sar;
 mod geojson_layer;
 mod kml_layer;
 pub mod replay;
@@ -149,6 +150,8 @@ pub struct AppModel {
     /// Optional SWOT marine vertical gravity gradient, independent of depth.
     pub show_swot_gravity: bool,
     pub gravity: gravity::GravityState,
+    pub sar: sar::SarState,
+    pub insar: sar::InsarState,
     /// Optional server-rendered hillshade projected into the local map.
     pub show_hillshade: bool,
     pub hillshade_source: crate::hillshade_source::Source,
@@ -407,6 +410,8 @@ impl AppModel {
             show_bathymetry: true,
             show_swot_gravity: false,
             gravity: gravity::GravityState::default(),
+            sar: sar::SarState::default(),
+            insar: sar::InsarState::default(),
             show_contours: true,
             contour_occlusion: true,
             tanaka_contours: app_settings.tanaka_contours,

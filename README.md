@@ -149,6 +149,14 @@ event → geolocated camera pips → live snapshot/MJPEG feed window.
 - **SWOT marine gravity** — optional offline Scripps SWOT_06 vertical gravity
   gradient in Globe and Local Earth views, revealing seafloor structure alongside
   bathymetry ([data-drive preparation and sources](docs/swot-marine-gravity.md)).
+- **Orbital SAR (Sentinel-1)** — optional offline global Sentinel-1 12-day
+  interferometric coherence and C-band backscatter across all global land
+  (`~1 km` global mosaic + `~90 m` native 1°×1° tiles) in Unified, Globe and
+  Local Earth views ([preparation and sources](docs/orbital-sar.md)).
+- **Orbital InSAR (VLM)** — optional offline multi-resolution Sentinel-1
+  vertical land motion (`mm/yr`) pyramid combining calibrated regional and
+  global archives with transparent unmeasured gaps
+  ([preparation and sources](docs/orbital-sar.md)).
 - **Multiplayer** — a companion web view that mirrors the analyst's live view onto a
   local mesh (see below).
 
