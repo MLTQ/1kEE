@@ -488,12 +488,73 @@ def ingest_comet_lics_frame(
 
     tif_p = cache_dir / 'comet_lics' / frame_id / f'{chosen}.geo.unw.tif'
     fetch_url(unw_url, tif_p)
-    # Convert radians -> mm/yr: d_los_mm_yr = (-lambda / (4*pi)) * rad / dt_yr
+    # Remove linear orbital/ionospheric ramp (a*x + b*y + c) across the 250 km swath
+    # so only localized subsidence bowls, faults, and volcanic deformation remain,
+    # then convert radians -> mm/yr: d_los_mm_yr = (-lambda / (4*pi)) * rad / dt_yr.
     scale = (-S1_WAVELENGTH_MM / (4.0 * math.pi)) / dt_yr
-    return ingest_geotiff_to_tiles(
-        tif_p, tiles_dir, manifest_tiles, 'comet_lics',
-        unit_scale_to_mm_yr=scale, tile_ppd=tile_ppd, extra_zero_is_nodata=True,
-    )
+    detrended = detrend_geotiff_plane(tif_p, scale=scale)
+    try:
+        return ingest_geotiff_to_tiles(
+            detrended, tiles_dir, manifest_tiles, 'comet_lics',
+            unit_scale_to_mm_yr=1.0, tile_ppd=tile_ppd, extra_zero_is_nodata=False,
+        )
+    finally:
+        detrended.unlink(missing_ok=True)
+
+
+def detrend_geotiff_plane(src_tif: pathlib.Path, scale: float) -> pathlib.Path:
+    """Subtract a least-squares 2D linear plane (a*x + b*y + c) from valid unwrapped phase pixels."""
+    meta = info(src_tif)
+    w, h = meta['size']
+    gt = meta['geoTransform']
+    dst_tif = src_tif.with_suffix('.detrended.tif')
+    with tempfile.TemporaryDirectory(prefix='.detrend-', dir=src_tif.parent) as tmp:
+        tmp_p = pathlib.Path(tmp)
+        raw_in = tmp_p / 'in.bil'
+        raw_out = tmp_p / 'out.bil'
+        run('gdal_translate', '-q', '-of', 'EHdr', '-ot', 'Float32', src_tif, raw_in)
+        arr = np.fromfile(raw_in, dtype='<f4').reshape((h, w)).copy()
+        valid = np.isfinite(arr) & (np.abs(arr) > 1e-7) & (np.abs(arr) < 1e4)
+        out = np.full((h, w), np.nan, dtype='<f4')
+        if np.count_nonzero(valid) > 200:
+            # Subsample valid pixels to fit the 2D linear plane quickly and robustly
+            vy, vx = np.nonzero(valid)
+            step = max(1, vy.size // 40000)
+            sy = (vy[::step].astype(np.float64) / max(h, 1)) - 0.5
+            sx = (vx[::step].astype(np.float64) / max(w, 1)) - 0.5
+            sz = arr[vy[::step], vx[::step]].astype(np.float64) * scale
+            # Clip extreme outliers during plane fit
+            lo, hi = np.percentile(sz, [2.0, 98.0])
+            keep = (sz >= lo) & (sz <= hi)
+            if np.count_nonzero(keep) > 50:
+                A = np.column_stack([sx[keep], sy[keep], np.ones(np.count_nonzero(keep))])
+                coef, _, _, _ = np.linalg.lstsq(A, sz[keep], rcond=None)
+                yy = (np.arange(h, dtype=np.float64) / max(h, 1)) - 0.5
+                xx = (np.arange(w, dtype=np.float64) / max(w, 1)) - 0.5
+                plane = (coef[0] * xx[None, :] + coef[1] * yy[:, None] + coef[2]).astype(np.float32)
+                out[valid] = (arr[valid] * np.float32(scale)) - plane[valid]
+        out.tofile(raw_out)
+        hdr = (
+            f'BYTEORDER      I\n'
+            f'LAYOUT         BIL\n'
+            f'NROWS          {h}\n'
+            f'NCOLS          {w}\n'
+            f'NBANDS         1\n'
+            f'NBITS          32\n'
+            f'BANDROWBYTES   {w * 4}\n'
+            f'TOTALROWBYTES  {w * 4}\n'
+            f'PIXELTYPE      FLOAT\n'
+            f'ULXMAP         {gt[0] + gt[1] * 0.5:.12f}\n'
+            f'ULYMAP         {gt[3] + gt[5] * 0.5:.12f}\n'
+            f'XDIM           {abs(gt[1]):.12f}\n'
+            f'YDIM           {abs(gt[5]):.12f}\n'
+        )
+        raw_out.with_suffix('.hdr').write_text(hdr)
+        run(
+            'gdal_translate', '-q', '-of', 'GTiff', '-a_srs', 'EPSG:4326',
+            '-a_nodata', 'nan', raw_out, dst_tif,
+        )
+    return dst_tif
 
 
 def build_overview_and_manifest(
