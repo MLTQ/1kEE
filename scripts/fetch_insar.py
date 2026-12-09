@@ -393,7 +393,10 @@ def ingest_global_coastal_nc(
                         lon_arr = np.array(f[k][:], dtype=np.float64)
                     elif lat_arr is None and kl in ('lat', 'latitude'):
                         lat_arr = np.array(f[k][:], dtype=np.float64)
-                    elif vlm_arr is None and ('vlm' in kl and 'err' not in kl and 'std' not in kl and 'unc' not in kl):
+                    elif vlm_arr is None and (
+                        k == 'OE24_GPS_InSAR_GIA'
+                        or ('vlm' in kl and 'err' not in kl and 'std' not in kl and 'unc' not in kl)
+                    ):
                         vlm_arr = np.array(f[k][:], dtype=np.float64)
         except Exception as e2:
             print(f'[global_coastal] Unable to decode NetCDF ({e2}); skipping.', flush=True)
