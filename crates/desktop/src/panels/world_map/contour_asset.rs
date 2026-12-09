@@ -131,6 +131,7 @@ pub fn blast_tile_caches() {
     super::gravity_layer::clear();
     super::sar_layer::clear();
     super::insar_layer::clear();
+    super::vdi_layer::clear();
     super::local_terrain_scene::hillshade_layer::clear();
     super::local_contour_pass::clear_instances();
     // Road, water and building geometry bakes one terrain elevation per vertex

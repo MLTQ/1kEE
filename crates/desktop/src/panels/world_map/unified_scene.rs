@@ -1807,6 +1807,9 @@ pub fn paint(
                 model.insar.opacity,
             );
         }
+        if model.vdi.enabled {
+            super::vdi_layer::draw_unified(painter, &proj, selected_root, &model.vdi);
+        }
         let vis_f32 = proj
             .visible_bounds()
             .map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32]);

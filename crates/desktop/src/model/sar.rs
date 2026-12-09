@@ -104,6 +104,48 @@ impl Default for InsarState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VdiPolarity {
+    #[default]
+    All,
+    VoidOnly,
+    RigidOnly,
+}
+
+impl VdiPolarity {
+    pub const ALL: [Self; 3] = [Self::All, Self::VoidOnly, Self::RigidOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Both (±VDI)",
+            Self::VoidOnly => "Void / Soft (+VDI)",
+            Self::RigidOnly => "Rigid / Dense (−VDI)",
+        }
+    }
+}
+
+pub struct VdiState {
+    pub enabled: bool,
+    pub polarity: VdiPolarity,
+    pub min_sigma: f32,
+    pub min_concordance: u8,
+    pub min_modalities: u8,
+    pub opacity: f32,
+}
+
+impl Default for VdiState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            polarity: VdiPolarity::All,
+            min_sigma: 0.25,
+            min_concordance: 0,
+            min_modalities: 1,
+            opacity: 0.88,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +161,8 @@ mod tests {
         let insar = InsarState::default();
         assert!(!insar.enabled);
         assert_eq!(insar.scale.limit_mm_yr(), 25.0);
+        let vdi = VdiState::default();
+        assert!(!vdi.enabled);
+        assert_eq!(vdi.polarity, VdiPolarity::All);
     }
 }

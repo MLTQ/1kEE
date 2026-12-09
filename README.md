@@ -157,6 +157,11 @@ event → geolocated camera pips → live snapshot/MJPEG feed window.
   vertical land motion (`mm/yr`) pyramid combining calibrated regional and
   global archives with transparent unmeasured gaps
   ([preparation and sources](docs/orbital-sar.md)).
+- **Fused Void & Deflection Index (VDI)** — optional offline concordance-gated
+  multi-modal geophysical fusion layer combining dual-band seismic speed, site
+  amplification, GPS `M₂` lunar body-tide residuals, 4 km gravity, and Orbital
+  InSAR VLM with live `|VDI|`, concordance, polarity, and modality-count gating
+  ([preparation and sources](docs/orbital-sar.md)).
 - **Multiplayer** — a companion web view that mirrors the analyst's live view onto a
   local mesh (see below).
 

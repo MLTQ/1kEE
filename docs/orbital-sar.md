@@ -76,9 +76,34 @@ Incremental runs preserve previously prepared tiles and merge overlapping region
 
 ---
 
+## 3. Fused Void & Deflection Index (`Derived/vdi/`)
+
+Enable **Layers → Fused Void & Deflection (VDI)** to view the concordance-gated multi-modal fusion of up to five independent physical observables per pixel:
+
+1. Dual-band multi-quake seismic wave-speed residual (`−z_speed`)
+2. Multi-quake vertical site amplification / resonance (`+z_amp`)
+3. Dense 5-minute GNSS `M₂` lunar body-tide residual (`z_tide`, polarity-aligned)
+4. NOAA 4 km Isostatic + high-pass local gravity (`−z_grav`)
+5. Orbital Sentinel-1 InSAR vertical land motion (`−z_insar`) + local high-pass bowl cue
+
+Each pixel is stored as 4 little-endian bytes (`i16` VDI in `0.01 σ`, `u8` concordance `0–100%`, `u8` active modality count `1–5`), enabling interactive **polarity** (`Both` / `Void +VDI` / `Rigid −VDI`), **`Min |VDI| (σ)`**, **`Concordance (%)`**, **`Modalities (1+ / 3+ / 4+ / 5)`**, and **opacity** controls directly in the Layers drawer.
+
+- **Warm orange → magenta (`+VDI`)**: Void / cavity / soft / subsiding / missing-mass signature.
+- **Electric cyan (`−VDI`)**: Rigid / dense / uplifting / high-velocity signature.
+
+### Preparation
+
+```bash
+python3 scripts/build_vdi.py --asset-root /run/media/m/Minkowski --hotbod-root ~/Code/HOTBOD
+```
+
+---
+
 ## Validation
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_fetch_sar.py scripts/test_fetch_insar.py
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_fetch_sar.py scripts/test_fetch_insar.py scripts/test_build_vdi.py
 cargo test -p one-thousand-electric-eye-desktop sar
+cargo test -p one-thousand-electric-eye-desktop vdi
+cargo test -p one-thousand-electric-eye-desktop real_minkowski -- --ignored --nocapture
 ```

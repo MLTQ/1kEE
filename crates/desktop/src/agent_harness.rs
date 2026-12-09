@@ -105,6 +105,7 @@ pub struct LayerControl {
     pub sar: Option<bool>,
     pub sar_kind: Option<String>,
     pub insar: Option<bool>,
+    pub vdi: Option<bool>,
     pub lidar: Option<bool>,
     /// `"studio"` or `"sun"`.
     pub atlas_light_mode: Option<String>,
@@ -309,6 +310,7 @@ pub struct LayersSnapshot {
     pub gravity: bool,
     pub sar: bool,
     pub insar: bool,
+    pub vdi: bool,
     pub lidar: bool,
 }
 
@@ -685,6 +687,7 @@ pub fn build_state_snapshot(model: &AppModel) -> StateSnapshot {
             gravity: model.gravity.enabled,
             sar: model.sar.enabled,
             insar: model.insar.enabled,
+            vdi: model.vdi.enabled,
             lidar: model.lidar.enabled,
         },
         annotations: model
@@ -1106,6 +1109,7 @@ fn apply_layer_control(l: LayerControl, model: &mut AppModel) {
         model.sar.kind = k;
     }
     if let Some(v) = l.insar { model.insar.enabled = v; }
+    if let Some(v) = l.vdi { model.vdi.enabled = v; }
     if let Some(v) = l.lidar { model.lidar.enabled = v; }
     if let Some(mode) = l.atlas_light_mode.as_deref() {
         match mode.trim().to_ascii_lowercase().as_str() {

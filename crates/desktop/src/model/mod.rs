@@ -152,6 +152,7 @@ pub struct AppModel {
     pub gravity: gravity::GravityState,
     pub sar: sar::SarState,
     pub insar: sar::InsarState,
+    pub vdi: sar::VdiState,
     /// Optional server-rendered hillshade projected into the local map.
     pub show_hillshade: bool,
     pub hillshade_source: crate::hillshade_source::Source,
@@ -412,6 +413,7 @@ impl AppModel {
             gravity: gravity::GravityState::default(),
             sar: sar::SarState::default(),
             insar: sar::InsarState::default(),
+            vdi: sar::VdiState::default(),
             show_contours: true,
             contour_occlusion: true,
             tanaka_contours: app_settings.tanaka_contours,

@@ -322,6 +322,16 @@ pub(super) fn paint_with_layout(
                 model.insar.opacity,
             );
         }
+        if model.vdi.enabled {
+            super::vdi_layer::draw_globe(
+                painter,
+                rect,
+                &layout,
+                &model.globe_view,
+                selected_root,
+                &model.vdi,
+            );
+        }
         model.global_weather.draw(painter.ctx(), rect.width().max(rect.height()) * ppp,
             || super::atlas_viewport::globe_visible(rect, &layout, &model.globe_view, ppp),
             |image| image.draw_globe(painter, &layout, &model.globe_view));
